@@ -381,7 +381,7 @@ impl Chart {
                 if kit::button(ui, t("tr.cancel_action"), kit::Look::Secondary, kit::H, None, true).clicked() { dismiss = true; ui.close(); }
             });
             if dismiss || !open {
-                self.pending_protect = None;
+                self.dismiss_protect();
             } else if let (Some(stop_limit), Some(pct)) = (p.how, p.share) {
                 self.pending_protect = Some(p);
                 self.choose_protect(stop_limit, pct);

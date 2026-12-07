@@ -38,8 +38,13 @@ pub enum Trigger { #[default] Mark, Last }
 pub struct Attach { pub tp: Option<f64>, pub sl: Option<f64>, pub trigger: Trigger }
 
 /// One active TP/SL. `pos` is the position side it protects (Buy = long); `qty` None = whole position.
+/// `limit_px` Some means a stop-limit order; legacy stored rows default to market.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct TpSl { pub id: String, pub ex: Exchange, pub symbol: String, pub pos: Side, pub take_profit: bool, pub trigger_px: f64, pub qty: Option<f64>, pub trigger: Trigger }
+pub struct TpSl {
+    pub id: String, pub ex: Exchange, pub symbol: String, pub pos: Side, pub take_profit: bool,
+    pub trigger_px: f64, pub qty: Option<f64>, pub trigger: Trigger,
+    #[serde(default)] pub limit_px: Option<f64>,
+}
 
 fn n(v: &Value) -> f64 { crate::num(v) }
 fn opposite(s: Side) -> Side { if s == Side::Buy { Side::Sell } else { Side::Buy } }
@@ -161,12 +166,11 @@ fn size(r: &Rules, qty: f64) -> Result<String> {
 /// `/v5/position/trading-stop` body. `size` Some = Partial (adds a level of that size to each
 /// given side), None = Full (sets / replaces the whole-position TP/SL). A price "0" cancels that side.
 pub fn bybit_body(symbol: &str, pos: Side, mode: Mode, tp: Option<&str>, sl: Option<&str>, size: Option<&str>, trigger: Trigger) -> Value {
-    bybit_exit(symbol, pos, mode, tp, sl, size, trigger, false)
+    bybit_exit(symbol, pos, mode, tp, sl, size, trigger, None)
 }
 
-/// `limit`: the close is a reduce-only limit at the same price as the trigger. Bybit accepts that
-/// only on a sized (Partial) TP/SL, never on Full.
-fn bybit_exit(symbol: &str, pos: Side, mode: Mode, tp: Option<&str>, sl: Option<&str>, size: Option<&str>, trigger: Trigger, limit: bool) -> Value {
+/// `limit_px`: the reduce-only limit price. Bybit accepts it only on a sized (Partial) TP/SL.
+fn bybit_exit(symbol: &str, pos: Side, mode: Mode, tp: Option<&str>, sl: Option<&str>, size: Option<&str>, trigger: Trigger, limit_px: Option<&str>) -> Value {
     let idx = match (mode, pos) { (Mode::OneWay, _) => 0, (Mode::Hedge, Side::Buy) => 1, (Mode::Hedge, Side::Sell) => 2 };
     let by = match trigger { Trigger::Mark => "MarkPrice", Trigger::Last => "LastPrice" };
     let mut b = json!({"category": "linear", "symbol": symbol, "positionIdx": idx, "tpslMode": if size.is_some() { "Partial" } else { "Full" }});
@@ -175,8 +179,8 @@ fn bybit_exit(symbol: &str, pos: Side, mode: Mode, tp: Option<&str>, sl: Option<
         b[if p == "tp" { "takeProfit" } else { "stopLoss" }] = px.into();
         if px == "0" { continue; }
         b[format!("{p}TriggerBy")] = by.into();
-        b[format!("{p}OrderType")] = (if limit { "Limit" } else { "Market" }).into();
-        if limit { b[format!("{p}LimitPrice")] = px.into(); }
+        b[format!("{p}OrderType")] = (if limit_px.is_some() { "Limit" } else { "Market" }).into();
+        if let Some(limit) = limit_px { b[format!("{p}LimitPrice")] = limit.into(); }
         if let Some(s) = size { b[format!("{p}Size")] = s.into(); }
     }
     b
@@ -189,7 +193,8 @@ pub fn bybit_drag(symbol: &str, pos: Side, mode: Mode, intent: &DragIntent, trig
     let px = price(r, intent.price)?;
     let q = intent.qty.map(|q| size(r, q)).transpose()?;
     let (tp, sl) = if intent.take_profit { (Some(px.as_str()), None) } else { (None, Some(px.as_str())) };
-    Ok(bybit_exit(symbol, pos, mode, tp, sl, q.as_deref(), trigger, intent.how == CloseHow::StopLimit))
+    let limit = (intent.how == CloseHow::StopLimit).then_some(px.as_str());
+    Ok(bybit_exit(symbol, pos, mode, tp, sl, q.as_deref(), trigger, limit))
 }
 
 /// A Bybit order row (REST `/v5/order/realtime` or the `order.linear` push) as a TP/SL, with
@@ -200,11 +205,16 @@ pub fn bybit_row(o: &Value) -> Option<(TpSl, bool)> {
     };
     let side = if o["side"] == "Sell" { Side::Sell } else { Side::Buy };
     let pos = match o["positionIdx"].as_i64() { Some(1) => Side::Buy, Some(2) => Side::Sell, _ => opposite(side) };
+    let limit_px = if o["orderType"] == "Limit" {
+        let field = if take_profit { "tpLimitPrice" } else { "slLimitPrice" };
+        Some(crate::opt_num(&o[field]).filter(|p| *p > 0.0).or_else(|| crate::opt_num(&o["price"]).filter(|p| *p > 0.0)).unwrap_or_else(|| n(&o["triggerPrice"])))
+    } else { None };
     Some((TpSl {
         id: o["orderId"].as_str()?.into(), ex: Exchange::Bybit, symbol: o["symbol"].as_str().unwrap_or_default().into(), pos, take_profit,
         trigger_px: n(&o["triggerPrice"]), qty: (o["tpslMode"] != "Full").then(|| n(&o["qty"])),
         // IndexPrice (only settable elsewhere) is reported as Mark, its closest sibling
         trigger: if o["triggerBy"] == "LastPrice" { Trigger::Last } else { Trigger::Mark },
+        limit_px,
     }, o["orderStatus"] == "Untriggered"))
 }
 
@@ -213,13 +223,13 @@ pub fn bybit_row(o: &Value) -> Option<(TpSl, bool)> {
 /// Algo-order params for one TP/SL. `qty` None = closePosition (whole position). Hedge mode sends
 /// positionSide and never reduceOnly (rejected there); one-way marks a sized order reduceOnly.
 pub fn binance_params(symbol: &str, pos: Side, mode: Mode, take_profit: bool, px: &str, qty: Option<&str>, trigger: Trigger) -> Vec<(&'static str, String)> {
-    binance_exit(symbol, pos, mode, take_profit, px, qty, trigger, false)
+    binance_exit(symbol, pos, mode, take_profit, px, qty, trigger, None)
 }
 
-/// `limit`: `STOP` / `TAKE_PROFIT` with `price` equal to the trigger and a quantity. Never
+/// `limit_px`: `STOP` / `TAKE_PROFIT` with a limit price and a quantity. Never
 /// `closePosition` — Binance rejects that combination.
-fn binance_exit(symbol: &str, pos: Side, mode: Mode, take_profit: bool, px: &str, qty: Option<&str>, trigger: Trigger, limit: bool) -> Vec<(&'static str, String)> {
-    let kind = match (take_profit, limit) {
+fn binance_exit(symbol: &str, pos: Side, mode: Mode, take_profit: bool, px: &str, qty: Option<&str>, trigger: Trigger, limit_px: Option<&str>) -> Vec<(&'static str, String)> {
+    let kind = match (take_profit, limit_px.is_some()) {
         (true, false) => "TAKE_PROFIT_MARKET", (false, false) => "STOP_MARKET",
         (true, true) => "TAKE_PROFIT", (false, true) => "STOP",
     };
@@ -228,10 +238,10 @@ fn binance_exit(symbol: &str, pos: Side, mode: Mode, take_profit: bool, px: &str
         ("type", kind.into()),
         ("triggerPrice", px.into()),
         ("workingType", match trigger { Trigger::Mark => "MARK_PRICE", Trigger::Last => "CONTRACT_PRICE" }.into())];
-    if limit { p.push(("price", px.into())); }
+    if let Some(limit) = limit_px { p.push(("price", limit.into())); }
     if mode == Mode::Hedge { p.push(("positionSide", if pos == Side::Buy { "LONG" } else { "SHORT" }.into())); }
     match qty {
-        None if !limit => p.push(("closePosition", "true".into())),
+        None if limit_px.is_none() => p.push(("closePosition", "true".into())),
         None => {}
         Some(q) => {
             p.push(("quantity", q.into()));
@@ -247,14 +257,16 @@ pub fn binance_drag(symbol: &str, pos: Side, mode: Mode, intent: &DragIntent, tr
     if intent.how == CloseHow::StopLimit && intent.qty.is_none() { bail!("stop-limit needs a size"); }
     let px = price(r, intent.price)?;
     let q = intent.qty.map(|q| size(r, q)).transpose()?;
-    Ok(binance_exit(symbol, pos, mode, intent.take_profit, &px, q.as_deref(), trigger, intent.how == CloseHow::StopLimit))
+    let limit = (intent.how == CloseHow::StopLimit).then_some(px.as_str());
+    Ok(binance_exit(symbol, pos, mode, intent.take_profit, &px, q.as_deref(), trigger, limit))
 }
 
 /// A Binance algo order row (REST `openAlgoOrders`) as a TP/SL. Only conditional TP/STOP orders
 /// that reduce a position count: closePosition, reduceOnly, or in hedge mode the closing side.
 pub fn binance_row(o: &Value) -> Option<TpSl> {
     if o["algoType"] != "CONDITIONAL" { return None; }
-    let take_profit = match o["orderType"].as_str()? {
+    let kind = o["orderType"].as_str()?;
+    let take_profit = match kind {
         "TAKE_PROFIT_MARKET" | "TAKE_PROFIT" => true, "STOP_MARKET" | "STOP" => false, _ => return None,
     };
     let side = if o["side"] == "SELL" { Side::Sell } else { Side::Buy };
@@ -265,10 +277,12 @@ pub fn binance_row(o: &Value) -> Option<TpSl> {
         _ => (opposite(side), close_all || o["reduceOnly"].as_bool() == Some(true)),
     };
     if !reduces { return None; }
+    let limit_px = matches!(kind, "TAKE_PROFIT" | "STOP").then(|| crate::opt_num(&o["price"]).filter(|p| *p > 0.0).unwrap_or_else(|| n(&o["triggerPrice"])));
     Some(TpSl {
         id: o["algoId"].to_string(), ex: Exchange::Binance, symbol: o["symbol"].as_str().unwrap_or_default().into(), pos, take_profit,
         trigger_px: n(&o["triggerPrice"]), qty: (!close_all).then(|| n(&o["quantity"])),
         trigger: if o["workingType"] == "MARK_PRICE" { Trigger::Mark } else { Trigger::Last },
+        limit_px,
     })
 }
 
@@ -397,7 +411,7 @@ pub async fn set_position_tpsl(ex: Exchange, k: &Keys, symbol: &str, pos: Side, 
                 let prev = old.iter().find(|t| t.pos == pos && t.take_profit == take_profit && t.qty.is_none());
                 if let Some(o) = prev {
                     if o.trigger == trigger && fmt_step(o.trigger_px, r.tick, false) == px { continue; }
-                    binance_cancel(k, &o.id).await?;
+                    cancel_for_replace(ex, k, symbol, &o.id).await?;
                 }
                 if let Err(e) = binance_place(k, &binance_params(symbol, pos, mode, take_profit, &px, None, trigger)).await {
                     let Some(o) = prev else { return Err(e) };
@@ -442,30 +456,48 @@ pub async fn add_partial(ex: Exchange, k: &Keys, symbol: &str, pos: Side, mode: 
 
 /// One staged level. `StopLimit` rests a reduce-only limit at the trigger; `Market` closes at market.
 pub async fn add_level(ex: Exchange, k: &Keys, symbol: &str, pos: Side, mode: Mode, take_profit: bool, trigger_px: f64, qty: f64, trigger: Trigger, how: CloseHow) -> Result<String> {
-    if k.demo { return crate::demo::add_partial(ex, symbol, pos, take_profit, trigger_px, qty, trigger).await; }
+    let limit_px = (how == CloseHow::StopLimit).then_some(trigger_px);
+    add_level_at(ex, k, symbol, pos, mode, take_profit, trigger_px, qty, trigger, how, limit_px).await
+}
+
+async fn add_level_at(ex: Exchange, k: &Keys, symbol: &str, pos: Side, mode: Mode, take_profit: bool, trigger_px: f64, qty: f64,
+                      trigger: Trigger, how: CloseHow, limit_px: Option<f64>) -> Result<String> {
+    if how == CloseHow::StopLimit && qty <= 0.0 { bail!("stop-limit needs a size"); }
+    if k.demo { return crate::demo::add_partial_with_limit(ex, symbol, pos, take_profit, trigger_px, qty, trigger, limit_px).await; }
     let r = rules(ex, symbol).await?;
     let (px, q) = (price(&r, trigger_px)?, size(&r, qty)?);
-    let limit = how == CloseHow::StopLimit;
+    let limit = if how == CloseHow::StopLimit { Some(price(&r, limit_px.unwrap_or(trigger_px))?) } else { None };
     match ex {
         Exchange::Bybit => {
             let (tp, sl) = if take_profit { (Some(px.as_str()), None) } else { (None, Some(px.as_str())) };
-            bybit(k, false, "/v5/position/trading-stop", bybit_exit(symbol, pos, mode, tp, sl, Some(&q), trigger, limit)).await?;
+            bybit(k, false, "/v5/position/trading-stop", bybit_exit(symbol, pos, mode, tp, sl, Some(&q), trigger, limit.as_deref())).await?;
             let (pxf, qf): (f64, f64) = (px.parse()?, q.parse()?);
+            let limitf = limit.as_deref().map(str::parse::<f64>).transpose()?;
+            let same_limit = |t: &TpSl| match (t.limit_px, limitf) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < r.tick / 2.0,
+                _ => false,
+            };
             let rows = bybit::realtime(k, "linear", Some(symbol)).await.unwrap_or_default();
             // newest first: the first matching untriggered level is the one just added
             Ok(rows.iter().filter_map(bybit_row)
                 .find(|(t, open)| *open && t.pos == pos && t.take_profit == take_profit && (t.trigger_px - pxf).abs() < r.tick / 2.0
-                      && t.qty.is_some_and(|x| (x - qf).abs() < r.step / 2.0))
+                      && t.qty.is_some_and(|x| (x - qf).abs() < r.step / 2.0)
+                      && same_limit(t))
                 .map(|(t, _)| t.id).unwrap_or_default())
         }
-        Exchange::Binance => binance_place(k, &binance_exit(symbol, pos, mode, take_profit, &px, Some(&q), trigger, limit)).await,
+        Exchange::Binance => binance_place(k, &binance_exit(symbol, pos, mode, take_profit, &px, Some(&q), trigger, limit.as_deref())).await,
         _ => bail!("{ex:?} TP/SL not implemented"),
     }
 }
 
-/// Rounded trigger and size of a level being put back, on the venue grid.
-fn restore_grid(t: &TpSl, r: &Rules) -> Result<(String, Option<String>)> {
-    Ok((price(r, t.trigger_px)?, t.qty.map(|q| size(r, q)).transpose()?))
+/// Rounded trigger, size, and limit price of a level being put back, on the venue grid.
+fn restore_grid(t: &TpSl, r: &Rules) -> Result<(String, Option<String>, Option<String>)> {
+    Ok((price(r, t.trigger_px)?, t.qty.map(|q| size(r, q)).transpose()?, t.limit_px.map(|p| price(r, p)).transpose()?))
+}
+
+fn moved_limit_px(t: &TpSl, new_trigger: f64) -> Option<f64> {
+    t.limit_px.map(|old| old + new_trigger - t.trigger_px)
 }
 
 /// One active TP/SL by id, read before it is cancelled (a symbol-scoped read: weight 1 on Binance).
@@ -477,31 +509,62 @@ async fn level_by_id(ex: Exchange, k: &Keys, symbol: &str, id: &str) -> Result<O
     })
 }
 
-/// Put a TP/SL that was cancelled before its replacement back: a whole-position level through
-/// `set_position_tpsl`, a sized one as a market close (a `TpSl` does not record whether it was a
-/// stop-limit; a market close protects at least as well).
+/// Cancel a level whose replacement is placed right after. A failed cancel is not proof the level
+/// is still there: the venue may have applied it and the answer been lost (timeout). The level is
+/// re-read: still active -> the error is returned and nothing changed; gone -> the caller may
+/// place the replacement, whose own failure path puts the old level back.
+async fn cancel_for_replace(ex: Exchange, k: &Keys, symbol: &str, id: &str) -> Result<()> {
+    let e = match cancel(ex, k, symbol, id).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    match level_by_id(ex, k, symbol, id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => bail!("cancel of {id} failed and the level is still active: {e:#}"),
+        Err(q) => bail!("cancel of {id} failed and the level could not be re-read ({q:#}): {e:#}; check Open Orders"),
+    }
+}
+
+/// Put a TP/SL that was cancelled before its replacement back. A whole-position level goes through
+/// `set_position_tpsl` (a whole-position stop-limit is refused). A sized level keeps the stored
+/// `limit_px`, so a stop-limit comes back as a stop-limit and a market level as a market close.
 async fn restore_level(k: &Keys, symbol: &str, pos: Side, mode: Mode, t: &TpSl) -> Result<()> {
     let r = rules(t.ex, symbol).await?;
-    let (px, q) = restore_grid(t, &r)?;
+    let (px, q, limit) = restore_grid(t, &r)?;
     match q {
         None => {
+            if limit.is_some() { bail!("a whole-position TP/SL cannot be restored as stop-limit"); }
             let (tp, sl) = if t.take_profit { (Some(t.trigger_px), None) } else { (None, Some(t.trigger_px)) };
             set_position_tpsl(t.ex, k, symbol, pos, mode, tp, sl, t.trigger).await
         }
-        Some(q) => add_level(t.ex, k, symbol, pos, mode, t.take_profit, px.parse()?, q.parse()?, t.trigger, CloseHow::Market).await.map(|_| ()),
+        Some(q) => add_level_at(t.ex, k, symbol, pos, mode, t.take_profit, px.parse()?, q.parse()?, t.trigger,
+            if limit.is_some() { CloseHow::StopLimit } else { CloseHow::Market }, limit.map(|v| v.parse()).transpose()?).await.map(|_| ()),
     }
 }
 
 /// Move one partial level to `price`: read it, cancel, add the same size at the new price; if the
 /// add fails the old level is put back (the same protection `place_drag` gives a replace).
 pub async fn move_partial(k: &Keys, t: &TpSl, price: f64, mode: Mode) -> Result<()> {
-    let q = t.qty.unwrap_or_default();
-    let prev = level_by_id(t.ex, k, &t.symbol, &t.id).await?.unwrap_or_else(|| t.clone());
-    cancel(t.ex, k, &t.symbol, &t.id).await?;
-    match add_level(t.ex, k, &t.symbol, t.pos, mode, t.take_profit, price, q, t.trigger, CloseHow::Market).await {
+    let prev = if k.demo { t.clone() } else { level_by_id(t.ex, k, &t.symbol, &t.id).await?.unwrap_or_else(|| t.clone()) };
+    let q = prev.qty.unwrap_or_default();
+    let limit_px = moved_limit_px(&prev, price);
+    let how = if limit_px.is_some() { CloseHow::StopLimit } else { CloseHow::Market };
+    if k.demo {
+        crate::demo::cancel(&prev.id)?;
+        return match crate::demo::add_partial_with_limit(t.ex, &t.symbol, t.pos, t.take_profit, price, q, t.trigger, limit_px).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let back = crate::demo::add_partial_with_limit(prev.ex, &prev.symbol, prev.pos, prev.take_profit, prev.trigger_px, q, prev.trigger, prev.limit_px).await;
+                let note = match back { Ok(_) => "restored, confirm it on the chart".to_string(), Err(b) => format!("NOT restored: {b:#}; the position may be unprotected, set a new TP/SL") };
+                bail!("{e:#}; previous {} at {} {note}", if prev.take_profit { "TP" } else { "SL" }, prev.trigger_px)
+            }
+        };
+    }
+    cancel_for_replace(prev.ex, k, &prev.symbol, &prev.id).await?;
+    match add_level_at(prev.ex, k, &prev.symbol, prev.pos, mode, prev.take_profit, price, q, prev.trigger, how, limit_px).await {
         Ok(_) => Ok(()),
         Err(e) => {
-            let back = restore_level(k, &t.symbol, t.pos, mode, &prev).await;
+            let back = restore_level(k, &prev.symbol, prev.pos, mode, &prev).await;
             let note = match back { Ok(()) => "restored, confirm it on the chart".to_string(), Err(b) => format!("NOT restored: {b:#}; the position may be unprotected, set a new TP/SL") };
             bail!("{e:#}; previous {} at {} {note}", if prev.take_profit { "TP" } else { "SL" }, prev.trigger_px)
         }
@@ -544,7 +607,7 @@ pub async fn place_drag(ex: Exchange, k: &Keys, symbol: &str, pos: Side, mode: M
     let q = intent.qty.unwrap_or_default();
     // the level being replaced, read BEFORE the cancel: afterwards it is gone and could not be put back
     let prev = match replace { Some(id) => level_by_id(ex, k, symbol, id).await?, None => None };
-    if let Some(p) = &prev { cancel(ex, k, symbol, &p.id).await?; }
+    if let Some(p) = &prev { cancel_for_replace(ex, k, symbol, &p.id).await?; }
     match add_level(ex, k, symbol, pos, mode, intent.take_profit, intent.price, q, trigger, intent.how).await {
         Ok(_) => Ok(()),
         Err(e) => {
@@ -631,6 +694,8 @@ mod tests {
         assert_eq!(b, json!({"category": "linear", "symbol": "BTCUSDT", "positionIdx": 0, "tpslMode": "Partial",
                              "stopLoss": "95000.0", "slTriggerBy": "LastPrice", "slOrderType": "Market", "slSize": "0.010"}));
         assert_eq!(bybit_body("X", Side::Sell, Mode::Hedge, None, None, None, Trigger::Mark)["positionIdx"], 2);
+        let b = bybit_exit("BTCUSDT", Side::Buy, Mode::OneWay, Some("90000.0"), None, Some("0.010"), Trigger::Mark, Some("89995.0"));
+        assert_eq!((b["tpOrderType"].as_str(), b["tpLimitPrice"].as_str()), (Some("Limit"), Some("89995.0")));
         // clear: "0" only, no trigger / order type
         let b = bybit_body("BTCUSDT", Side::Buy, Mode::OneWay, Some("0"), Some("0"), None, Trigger::Mark);
         assert_eq!(b, json!({"category": "linear", "symbol": "BTCUSDT", "positionIdx": 0, "tpslMode": "Full", "takeProfit": "0", "stopLoss": "0"}));
@@ -669,7 +734,12 @@ mod tests {
         let (t, open) = bybit_row(&o).unwrap();
         assert!(open);
         assert_eq!(t, TpSl { id: "fd43".into(), ex: Exchange::Bybit, symbol: "ETHUSDT".into(), pos: Side::Buy, take_profit: true,
-                             trigger_px: 2500.0, qty: Some(0.1), trigger: Trigger::Mark });
+                             trigger_px: 2500.0, qty: Some(0.1), trigger: Trigger::Mark, limit_px: None });
+        let mut limit = o.clone();
+        limit["orderType"] = "Limit".into();
+        limit["price"] = "2499.5".into();
+        limit["tpLimitPrice"] = "2499.5".into();
+        assert_eq!(bybit_row(&limit).unwrap().0.limit_px, Some(2499.5));
         // whole-position SL of a one-way short (Buy order), triggered on last, now cancelled
         let o = json!({"orderId": "a1", "symbol": "BTCUSDT", "qty": "0", "side": "Buy", "positionIdx": 0, "orderStatus": "Cancelled",
             "stopOrderType": "StopLoss", "triggerPrice": "95000", "triggerBy": "LastPrice", "tpslMode": "Full"});
@@ -690,7 +760,7 @@ mod tests {
         let mut o = doc[0].clone();
         o["reduceOnly"] = true.into();
         assert_eq!(binance_row(&o).unwrap(), TpSl { id: "2148627".into(), ex: Exchange::Binance, symbol: "BNBUSDT".into(), pos: Side::Buy,
-                                                    take_profit: true, trigger_px: 750.0, qty: Some(0.01), trigger: Trigger::Last });
+                                                    take_profit: true, trigger_px: 750.0, qty: Some(0.01), trigger: Trigger::Last, limit_px: Some(750.0) });
         // hedge whole-position SL of a short
         let o = json!({"algoId": 7, "algoType": "CONDITIONAL", "orderType": "STOP_MARKET", "symbol": "BTCUSDT", "side": "BUY", "positionSide": "SHORT",
                        "quantity": "0", "triggerPrice": "95000", "workingType": "MARK_PRICE", "closePosition": true, "reduceOnly": false});
@@ -719,12 +789,24 @@ mod tests {
 
     #[test]
     fn restore_levels_stay_on_the_grid() {
-        let t = TpSl { id: "1".into(), ex: Exchange::Binance, symbol: "BTCUSDT".into(), pos: Side::Buy, take_profit: true, trigger_px: 90_000.04, qty: None, trigger: Trigger::Mark };
-        assert_eq!(restore_grid(&t, &r()).unwrap(), ("90000.0".into(), None));
+        let t = TpSl { id: "1".into(), ex: Exchange::Binance, symbol: "BTCUSDT".into(), pos: Side::Buy, take_profit: true, trigger_px: 90_000.04, qty: None, trigger: Trigger::Mark, limit_px: None };
+        assert_eq!(restore_grid(&t, &r()).unwrap(), ("90000.0".into(), None, None));
         let t = TpSl { qty: Some(0.0104), ..t };
-        assert_eq!(restore_grid(&t, &r()).unwrap(), ("90000.0".into(), Some("0.010".into())));
+        assert_eq!(restore_grid(&t, &r()).unwrap(), ("90000.0".into(), Some("0.010".into()), None));
+        let t = TpSl { limit_px: Some(89_999.84), ..t };
+        assert_eq!(restore_grid(&t, &r()).unwrap(), ("90000.0".into(), Some("0.010".into()), Some("89999.8".into())));
         assert!(restore_grid(&TpSl { trigger_px: f64::NAN, ..t.clone() }, &r()).is_err());
         assert!(restore_grid(&TpSl { qty: Some(0.0004), ..t }, &r()).is_err());
+    }
+
+    #[test]
+    fn tpsl_legacy_rows_default_to_market_and_moves_keep_limit_offset() {
+        let legacy = json!({"id":"old","ex":"Bybit","symbol":"BTCUSDT","pos":"Buy","take_profit":true,"trigger_px":100.0,"qty":0.5,"trigger":"Mark"});
+        let t: TpSl = serde_json::from_value(legacy).unwrap();
+        assert_eq!(t.limit_px, None);
+        let limit = TpSl { limit_px: Some(99.5), ..t.clone() };
+        assert_eq!(moved_limit_px(&limit, 110.0), Some(109.5));
+        assert_eq!(moved_limit_px(&t, 110.0), None);
     }
 
     #[test]

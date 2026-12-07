@@ -24,6 +24,21 @@ pub struct Bal { pub coin: String, pub free: f64, pub locked: f64, pub borrowed:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect { Plain, Borrow, Repay }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepayOutcome {
+    NotRequested,
+    /// Binance handles AUTO_REPAY on its order itself.
+    VenueManaged,
+    Repaid { coin: String, filled: f64 },
+    Pending { coin: String, status: String, filled: f64, qty: f64, message: String },
+    Skipped { status: String, filled: f64, qty: f64 },
+    Failed { coin: String, filled: f64, message: String },
+}
+
+/// An order was accepted even when its separate repayment is still pending or failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotSubmission { pub id: String, pub repay: RepayOutcome }
+
 /// Margin borrow APR (fraction per year) of each asset at the user's own VIP tier, which the public
 /// margin data cannot give. Binance: `GET /sapi/v1/margin/crossMarginData?coin=` (weight 1 per coin,
 /// through the rate-limit pause like every signed call); an asset the venue has no rate for is left out.
@@ -143,28 +158,120 @@ pub fn binance_params(symbol: &str, side: Side, kind: Kind, qty: &str, px: Optio
 
 pub fn effect_str(e: Effect) -> &'static str { match e { Effect::Plain => "NO_SIDE_EFFECT", Effect::Borrow => "MARGIN_BUY", Effect::Repay => "AUTO_REPAY" } }
 
+/// Repay only from the asset the order receives: a BUY receives base, a SELL receives quote.
+/// The quote must be USDT or USDC; no-convert repayment never converts another coin.
+fn bybit_repay_coin(symbol: &str, side: Side) -> Result<String> {
+    for coin in ["USDT", "USDC"] {
+        if let Some(base) = symbol.strip_suffix(coin).filter(|base| !base.is_empty()) {
+            return Ok(match side { Side::Buy => base, Side::Sell => coin }.to_string());
+        }
+    }
+    bail!("Bybit Repay supports only USDT or USDC quote pairs; refusing to convert another asset")
+}
+
+fn bybit_no_convert_repay_body(coin: &str) -> Value {
+    json!({"coin": coin, "repaymentType": "FLEXIBLE"})
+}
+
+fn validate_bybit_repay_order(kind: Kind) -> Result<()> {
+    if kind != Kind::Market { bail!("Bybit Repay accepts market orders only; limit and post-only orders could fill after repayment monitoring ends"); }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OrderSnapshot { status: String, filled: f64, qty: f64 }
+
+fn order_snapshot(row: &Value) -> Option<OrderSnapshot> {
+    Some(OrderSnapshot { status: row["orderStatus"].as_str()?.to_string(), filled: n(&row["cumExecQty"]), qty: n(&row["qty"]) })
+}
+
+fn order_terminal(status: &str) -> bool {
+    matches!(status, "Filled" | "Cancelled" | "Canceled" | "PartiallyFilledCancelled" | "PartiallyFilledCanceled" | "Rejected" | "Deactivated")
+}
+
+fn repay_result_status(v: &Value) -> Option<&str> {
+    v["resultStatus"].as_str()
+        .or_else(|| v["result"]["resultStatus"].as_str())
+        .or_else(|| v.as_array().and_then(|rows| rows.first()).and_then(|row| row["resultStatus"].as_str()))
+}
+
+async fn bybit_order_snapshot(k: &Keys, symbol: &str, id: &str) -> Result<Option<OrderSnapshot>> {
+    let params = json!({"category": "spot", "symbol": symbol, "orderId": id});
+    let realtime = bybit(k, true, "/v5/order/realtime", params.clone()).await;
+    if let Ok(v) = &realtime {
+        if let Some(row) = v["list"].as_array().and_then(|rows| rows.first()) {
+            if let Some(snapshot) = order_snapshot(row) { return Ok(Some(snapshot)); }
+        }
+    }
+    let history = bybit(k, true, "/v5/order/history", params).await;
+    if let Ok(v) = history {
+        if let Some(row) = v["list"].as_array().and_then(|rows| rows.first()) { return Ok(order_snapshot(row)); }
+    }
+    match realtime { Err(e) => Err(e), Ok(_) => Ok(None) }
+}
+
+/// Market spot orders are IOC-like on Bybit. Read through short delays until terminal so partial
+/// fills are known before Repay runs; an inconclusive response is surfaced as pending.
+async fn wait_market_terminal(k: &Keys, symbol: &str, id: &str, expected_qty: f64) -> std::result::Result<OrderSnapshot, OrderSnapshot> {
+    let mut last = OrderSnapshot { status: "Unknown".into(), filled: 0.0, qty: expected_qty };
+    for _ in 0..20 {
+        match bybit_order_snapshot(k, symbol, id).await {
+            Ok(Some(snapshot)) => {
+                last = snapshot;
+                if order_terminal(&last.status) { return Ok(last); }
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Err(last)
+}
+
 /// Spot order, or a margin order when `margin` is set.
 #[allow(clippy::too_many_arguments)]
-pub async fn place(ex: Exchange, k: &Keys, symbol: &str, side: Side, kind: Kind, qty: f64, r: &Rules, ref_px: f64, margin: Option<Effect>) -> Result<String> {
+pub async fn place(ex: Exchange, k: &Keys, symbol: &str, side: Side, kind: Kind, qty: f64, r: &Rules, ref_px: f64, margin: Option<Effect>) -> Result<SpotSubmission> {
     if k.demo {
         if margin.is_some() { bail!("demo: margin loans are not simulated"); }
-        return crate::demo::place(ex, crate::Market::Spot, &super::OrderReq { symbol: symbol.into(), pos: side, close: false, kind, qty, client_id: None, attach: None }, r, ref_px);
+        let id = crate::demo::place(ex, crate::Market::Spot, &super::OrderReq { symbol: symbol.into(), pos: side, close: false, kind, qty, client_id: None, attach: None }, r, ref_px)?;
+        return Ok(SpotSubmission { id, repay: RepayOutcome::NotRequested });
     }
+    let bybit_repay = ex == Exchange::Bybit && margin == Some(Effect::Repay);
+    let repay_coin = if bybit_repay {
+        validate_bybit_repay_order(kind)?;
+        Some(bybit_repay_coin(symbol, side)?)
+    } else { None };
     let (q, px) = checked_side(kind, qty, r, ref_px, side)?;
     match ex {
         Exchange::Bybit => {
             let v = bybit(k, false, "/v5/order/create", bybit_body(symbol, side, kind, &q, px.as_deref(), margin.is_some())).await?;
             let id = v["orderId"].as_str().unwrap_or_default().to_string();
             if id.is_empty() { bail!("bybit spot: no order id in the answer: HTTP 2xx: {v}"); }
-            // Bybit has no repay-on-fill flag: the order's own outcome is awaited, then the
-            // liability is repaid from what is free. Both margin sides send isLeverage=1 (V5 docs:
-            // 0 = spot, 1 = margin trading) so a borrowed-coin sell is not refused for free balance.
-            if margin == Some(Effect::Repay) {
-                if !wait_filled(k, symbol, &id).await { return Err(anyhow!("order {id} placed but not filled: repay skipped")); }
-                let coin = if side == Side::Buy { symbol.strip_suffix("USDT").unwrap_or(symbol) } else { "USDT" };
-                bybit(k, false, "/v5/account/quick-repayment", json!({"coin": coin})).await.map_err(|e| anyhow!("order {id} placed, repay failed: {e:#}"))?;
-            }
-            Ok(id)
+            // Bybit has no repay-on-fill flag. Observe the Market order's final fill, then repay
+            // only the asset received by the order from that asset's available balance. `isLeverage=1`
+            // applies to both sides of margin trading.
+            let repay = match repay_coin {
+                None => RepayOutcome::NotRequested,
+                Some(coin) => match wait_market_terminal(k, symbol, &id, q.parse().unwrap_or(qty)).await {
+                    Err(s) => RepayOutcome::Pending { coin: coin.into(), status: s.status, filled: s.filled, qty: s.qty,
+                        message: "order was placed; its terminal fill status could not be confirmed, so repayment was not sent".into() },
+                    Ok(s) if s.filled <= 0.0 => RepayOutcome::Skipped { status: s.status, filled: s.filled, qty: s.qty },
+                    Ok(s) => match bybit(k, false, "/v5/account/no-convert-repay", bybit_no_convert_repay_body(&coin)).await {
+                        Err(e) => RepayOutcome::Failed { coin: coin.into(), filled: s.filled, message: format!("order {id} was placed; repayment failed: {e:#}") },
+                        Ok(v) => match repay_result_status(&v) {
+                            Some("SU") => RepayOutcome::Repaid { coin: coin.into(), filled: s.filled },
+                            Some("P") => RepayOutcome::Pending { coin: coin.into(), status: s.status, filled: s.filled, qty: s.qty,
+                                message: "order was placed; Bybit accepted repayment for processing, but has not confirmed completion".into() },
+                            Some("FA") => RepayOutcome::Failed { coin: coin.into(), filled: s.filled, message: "Bybit no-convert repayment returned FA".into() },
+                            Some(other) => RepayOutcome::Pending { coin: coin.into(), status: s.status, filled: s.filled, qty: s.qty,
+                                message: format!("order was placed; Bybit returned unrecognized repayment status {other}") },
+                            None => RepayOutcome::Pending { coin: coin.into(), status: s.status, filled: s.filled, qty: s.qty,
+                                message: "order was placed; Bybit did not return a repayment status".into() },
+                        },
+                    },
+                },
+            };
+            Ok(SpotSubmission { id, repay })
         }
         Exchange::Binance => {
             let mut p = binance_params(symbol, side, kind, &q, px.as_deref());
@@ -173,25 +280,11 @@ pub async fn place(ex: Exchange, k: &Keys, symbol: &str, side: Side, kind: Kind,
                 Some(e) => { p.push(("sideEffectType", effect_str(e).into())); let (h, pre) = binance_margin(k).await?; (h, format!("{pre}/order")) }
             };
             let v = binance_at(k, host, reqwest::Method::POST, &path, &p).await?;
-            super::order_id(&v, "orderId")
+            let id = super::order_id(&v, "orderId")?;
+            Ok(SpotSubmission { id, repay: if margin == Some(Effect::Repay) { RepayOutcome::VenueManaged } else { RepayOutcome::NotRequested } })
         }
         _ => bail!("{ex:?}: spot trading not supported yet"),
     }
-}
-
-/// Poll one Bybit spot order until it fills (true) or ends unfilled / the ~5 s wait runs out
-/// (false). Repaying before the order produced its proceeds would repay from the wrong balance.
-async fn wait_filled(k: &Keys, symbol: &str, id: &str) -> bool {
-    for _ in 0..10 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let v = bybit(k, true, "/v5/order/realtime", json!({"category": "spot", "symbol": symbol, "orderId": id})).await;
-        match v.ok().and_then(|v| v["list"][0]["orderStatus"].as_str().map(String::from)).as_deref() {
-            Some("Filled") => return true,
-            Some("Cancelled" | "Rejected" | "PartiallyFilledCancelled" | "Deactivated") => return false,
-            _ => {}
-        }
-    }
-    false
 }
 
 pub async fn cancel(ex: Exchange, k: &Keys, symbol: &str, id: &str, margin: bool) -> Result<()> {
@@ -374,6 +467,28 @@ mod tests {
         assert!(b.get("isLeverage").is_none() && bybit_body("BTCUSDT", Side::Buy, Kind::Market, "0.001", None, true)["isLeverage"] == 1);
         let p = binance_params("BTCUSDT", Side::Sell, Kind::Limit { price: 1.0, tif: Tif::PostOnly }, "1", Some("1.00"));
         assert!(p.contains(&("type", "LIMIT_MAKER".into())) && !p.iter().any(|x| x.0 == "timeInForce"));
+    }
+
+    #[test]
+    fn bybit_repay_scopes_quote_and_reports_order_state() {
+        assert_eq!(bybit_repay_coin("BTCUSDT", Side::Buy).unwrap(), "BTC");
+        assert_eq!(bybit_repay_coin("BTCUSDT", Side::Sell).unwrap(), "USDT");
+        assert_eq!(bybit_repay_coin("BTCUSDC", Side::Buy).unwrap(), "BTC");
+        assert_eq!(bybit_repay_coin("BTCUSDC", Side::Sell).unwrap(), "USDC");
+        assert!(bybit_repay_coin("BTCETH", Side::Sell).is_err() && bybit_repay_coin("USDC", Side::Buy).is_err());
+        assert_eq!(bybit_no_convert_repay_body("USDC"), json!({"coin": "USDC", "repaymentType": "FLEXIBLE"}));
+        assert!(validate_bybit_repay_order(Kind::Market).is_ok());
+        assert!(validate_bybit_repay_order(Kind::Limit { price: 1.0, tif: Tif::Ioc }).is_err());
+        assert!(validate_bybit_repay_order(Kind::Limit { price: 1.0, tif: Tif::PostOnly }).is_err());
+
+        let partial = order_snapshot(&json!({"orderStatus": "PartiallyFilled", "cumExecQty": "0.4", "qty": "1"})).unwrap();
+        assert_eq!(partial, OrderSnapshot { status: "PartiallyFilled".into(), filled: 0.4, qty: 1.0 });
+        assert!(!order_terminal(&partial.status));
+        assert!(order_terminal("PartiallyFilledCanceled") && order_terminal("Filled"));
+        assert_eq!(repay_result_status(&json!({"resultStatus": "P"})), Some("P"));
+        assert_eq!(repay_result_status(&json!({"result": {"resultStatus": "SU"}})), Some("SU"));
+        assert_eq!(repay_result_status(&json!([{"resultStatus": "SU"}])), Some("SU"));
+        assert_eq!(repay_result_status(&json!({"resultStatus": "FA"})), Some("FA"));
     }
 
     #[test]

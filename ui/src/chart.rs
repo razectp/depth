@@ -272,8 +272,10 @@ pub struct Chart {
     #[serde(skip)] toast: Option<(String, std::time::Instant, Color32)>,
     /// one cell of a multi-chart layout: the legend names the interval
     #[serde(skip)] pub multi: bool,
-    /// a layout cell's own symbol ("" = the active one); the active cell's is always ""
+    /// a layout cell's own base ("" = the active pair); the active cell's is always ""
     pub sym: String,
+    /// quote for a pinned cell. Missing in older settings means USDT (the former cell-feed default).
+    pub sym_quote: String,
     /// the cell's pair button was clicked this frame, and where it sits (a press there does not activate the cell)
     #[serde(skip)] pub pick: bool,
     #[serde(skip)] pub pick_rect: Rect,
@@ -312,7 +314,7 @@ impl Default for Chart {
     fn default() -> Self {
         Chart {
             tf: 1, src: None, heat: true, liqmap: false, liq: LiqCache::default(), view: charting::Chart::default(), reset_req: false, auto_req: false, bar_w: 7.0, cache: HeatCache::default(), walls_at: Default::default(),
-            drawings: Default::default(), tool: None, pending: vec![], hot: None, drag: None, committed: None, undo: vec![], redo: vec![], menu: None, replay: None, alert_px: Default::default(), fired: vec![], toast: None, multi: false, sym: String::new(), pick: false, pick_rect: Rect::NOTHING, line_hot: None, line_drag: None, pending_move: None, pending_protect: None, actions: vec![], confirm: true, trading: false, equity: None, amends: false, risk_pct: 1.0, layout: "1".into(), layout_req: None, scripts: vec![], script_out: vec![], ind: Ind::default(), hide: false, alert_sound: "depth:chime".into(), ma: false, mas: default_mas(), magnet: true, sr: true, walls: true, mark: true, breakouts: true, vwap: true, bb: false, fp: false, fp_style: 0, whales: false, fills_on: true, algos: true, whale_usd: 100_000.0, cone: false, poly: false, odds: vec![], mark_ex: None, style: 2, lines: vec![], wants_options: false, fills: vec![], base_unit: String::new(), scale: Scale::Linear,
+            drawings: Default::default(), tool: None, pending: vec![], hot: None, drag: None, committed: None, undo: vec![], redo: vec![], menu: None, replay: None, alert_px: Default::default(), fired: vec![], toast: None, multi: false, sym: String::new(), sym_quote: "USDT".into(), pick: false, pick_rect: Rect::NOTHING, line_hot: None, line_drag: None, pending_move: None, pending_protect: None, actions: vec![], confirm: true, trading: false, equity: None, amends: false, risk_pct: 1.0, layout: "1".into(), layout_req: None, scripts: vec![], script_out: vec![], ind: Ind::default(), hide: false, alert_sound: "depth:chime".into(), ma: false, mas: default_mas(), magnet: true, sr: true, walls: true, mark: true, breakouts: true, vwap: true, bb: false, fp: false, fp_style: 0, whales: false, fills_on: true, algos: true, whale_usd: 100_000.0, cone: false, poly: false, odds: vec![], mark_ex: None, style: 2, lines: vec![], wants_options: false, fills: vec![], base_unit: String::new(), scale: Scale::Linear,
             panes: vec![(Pane::Vol, true), (Pane::Cvd, true), (Pane::Oi, true), (Pane::Funding, false), (Pane::Basis, false), (Pane::Ls, false), (Pane::Premium, false), (Pane::Ofi, false), (Pane::BookFlow, false), (Pane::Rsi, false), (Pane::Macd, false), (Pane::Delta, false), (Pane::Iv, false), (Pane::Skew, false)],
         }
     }
@@ -515,14 +517,14 @@ impl charting::Overlay for Ov<'_> {
 }
 
 impl Chart {
-    pub fn show(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str) {
+    pub fn show_pair(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str, quote: &str) {
         // one-time move to the calmer defaults (fewer overlays on by default); each stays a toggle
         if self.style < 2 { self.ma = false; self.walls = false; self.cone = false; self.style = 2; }
         // panes added after a layout was saved
         for p in [Pane::Premium, Pane::Ofi, Pane::BookFlow, Pane::Rsi, Pane::Macd, Pane::Delta, Pane::Iv, Pane::Skew] { if !self.panes.iter().any(|x| x.0 == p) { self.panes.push((p, false)); } }
         let smarket = if market == Market::Margin { Market::Spot } else { market };
         self.wants_options = self.panes.iter().any(|(p, on)| *on && matches!(p, Pane::Iv | Pane::Skew));
-        self.toolbar(ui, a, smarket, base);
+        self.toolbar(ui, a, smarket, base, quote);
         self.base_unit = base.to_string();
         let Some((raw, bars, loading_tf, now, next_t, live)) = self.load_bars(ui, a, smarket) else { return };
 
@@ -534,7 +536,7 @@ impl Chart {
         let room = ((ui.available_height() - TIME_H - inset - 120.0) / SUB_H).max(0.0) as usize;
         // custom indicators under the built-in panes: only those whose pane fits run (each costs
         // script time); a deleted file just drops out
-        let key = format!("{}|{}|{:?}|{:?}", self.base_unit, self.tf, self.src, smarket);
+        let key = format!("{}/{}|{}|{:?}|{:?}", self.base_unit, quote, self.tf, self.src, smarket);
         let run = room.saturating_sub(panes.len());
         self.script_out = self.scripts.iter().filter_map(|s| crate::script::run(s, &key, &bars)).take(run).collect();
         panes.extend((0..self.script_out.len()).map(|i| Pane::Script(i as u16)));
@@ -551,7 +553,7 @@ impl Chart {
         (w.fmt_price, w.fmt_time) = (Some(fmt_dp as fn(f64, usize) -> String), Some(fmt::axis_time as fn(i64, charting::TimeLabel) -> String));
         let candles: Vec<charting::Candle> = bars.iter().map(|b| charting::Candle { t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.vol }).collect();
         // another symbol / interval / source snaps the auto-fit; the interval's history arriving asks for the older page again
-        let key = format!("{base}|{}|{:?}|{loading_tf}", self.tf, self.src);
+        let key = format!("{base}/{quote}|{}|{:?}|{loading_tf}", self.tf, self.src);
         let auto = w.y_range.is_none();
         let bar_ms = self.tf * 60_000;
         let mut ov = Ov { ch: self, d: Data { a, market, smarket, live, loading_tf, raw: &raw, bars: &bars, base }, panes, auto, taken: vec![], legend3: vec![],
@@ -737,7 +739,7 @@ mod tests {
     fn frames(ctx: &egui::Context, ch: &mut Chart, a: &Agg, batches: Vec<Vec<egui::Event>>) {
         for ev in batches {
             let input = egui::RawInput { events: ev, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| ch.show(ui, a, Market::Spot, "BTC"));
+            let mut out = ctx.run_ui(input, |ui| ch.show_pair(ui, a, Market::Spot, "BTC", "USDT"));
             // no renderer: the texture uploads are dropped on purpose
             out.textures_delta.clear();
         }

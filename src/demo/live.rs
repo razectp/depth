@@ -421,7 +421,7 @@ pub async fn set_tpsl(ex: Exchange, symbol: &str, pos: Side, tp: Option<f64>, sl
     if tp.is_none() && sl.is_none() { bail!("nothing to set"); }
     let r = trade::rules(ex, symbol).await?;
     let new: Vec<TpSl> = [(true, tp), (false, sl)].into_iter().filter_map(|(take_profit, px)| {
-        Some(TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(px?, r.tick, false).parse().ok()?, qty: None, trigger })
+        Some(TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(px?, r.tick, false).parse().ok()?, qty: None, trigger, limit_px: None })
     }).collect();
     let mut l = live();
     l.ready()?;
@@ -442,10 +442,16 @@ pub fn clear_tpsl(ex: Exchange, symbol: &str, pos: Side, tp: bool, sl: bool) -> 
 
 /// One staged TP or SL level of `qty` base units; returns its id.
 pub async fn add_partial(ex: Exchange, symbol: &str, pos: Side, take_profit: bool, trigger_px: f64, qty: f64, trigger: Trigger) -> Result<String> {
+    add_partial_with_limit(ex, symbol, pos, take_profit, trigger_px, qty, trigger, None).await
+}
+
+pub async fn add_partial_with_limit(ex: Exchange, symbol: &str, pos: Side, take_profit: bool, trigger_px: f64, qty: f64, trigger: Trigger, limit_px: Option<f64>) -> Result<String> {
     let r = trade::rules(ex, symbol).await?;
     let q: f64 = trade::fmt_step(qty, r.step, true).parse()?;
     if q <= 0.0 || q < r.min_qty { bail!("size {q} below minimum {}", r.min_qty); }
-    let t = TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(trigger_px, r.tick, false).parse()?, qty: Some(q), trigger };
+    if limit_px.is_some_and(|p| !(p.is_finite() && p > 0.0)) { bail!("invalid stop-limit price"); }
+    let limit_px = limit_px.map(|p| trade::fmt_step(p, r.tick, false).parse()).transpose()?;
+    let t = TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(trigger_px, r.tick, false).parse()?, qty: Some(q), trigger, limit_px };
     let id = t.id.clone();
     let mut l = live();
     l.ready()?;
@@ -510,7 +516,7 @@ mod tests {
         assert_eq!(drain(&mut rx), ["Fill 1@100", "Position Buy 1", "Position Sell 0", "Wallet", "OrderDone", "TpSlDone"]);
         assert!(!l.ids.contains_key(&id));
         // a TP replaced by a new one: the old one's done push; a cancel: the order's
-        let t = |id: &str, px| TpSl { id: id.into(), ex: BY, symbol: "BTCUSDT".into(), pos: Buy, take_profit: true, trigger_px: px, qty: None, trigger: Trigger::Last };
+        let t = |id: &str, px| TpSl { id: id.into(), ex: BY, symbol: "BTCUSDT".into(), pos: Buy, take_profit: true, trigger_px: px, qty: None, trigger: Trigger::Last, limit_px: None };
         l.sim.set_tpsl(t("t1", 120.0), 5).unwrap();
         l.sim.set_tpsl(t("t2", 130.0), 5).unwrap();
         l.commit();

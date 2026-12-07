@@ -4,7 +4,7 @@ use super::*;
 use super::chrome::{chevron_down, layout_glyph, menu_head, menu_row, menu_rows, menu_sep, pill, tb_button, tool_button, vsep, Glyph, Tb};
 
 impl Chart {
-    pub(super) fn toolbar(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str) {
+    pub(super) fn toolbar(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str, quote: &str) {
         // design: a 36 px bar, controls in its top 28 px, 8 px clear of the hairline; compact interval pills, outlined menus, tools on a strip
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
         ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, line()));
@@ -13,7 +13,7 @@ impl Chart {
         ui.spacing_mut().item_spacing.x = 2.0;
         // a layout cell names its pair; clicking it picks the cell's own symbol
         if self.multi {
-            let b = tb_button(ui, depth::alias::display(base).0, Tb::Outline, 0, true).on_hover_text(super::l("Choose pair"));
+            let b = tb_button(ui, &format!("{}/{}", depth::alias::display(base).0, quote), Tb::Outline, 0, true).on_hover_text(super::l("Choose pair"));
             self.pick_rect = b.rect;
             if b.clicked() { self.pick = true; }
             ui.add_space(4.0);

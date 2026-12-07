@@ -47,6 +47,10 @@ pub struct Venue {
     pub ts: i64,
     /// local receive time of the last book/BBO update
     pub fresh: i64,
+    /// local receive time of the last depth update, used to recognize stale books between sessions
+    book_fresh: i64,
+    /// whether this venue has supplied a depth baseline in its current freshness window
+    book_started: bool,
 }
 
 impl Venue {
@@ -751,10 +755,15 @@ impl Agg {
                 }
             }
             Event::Book { snapshot, bids, asks } => {
-                // a snapshot replaces the whole book: diffing it against the old one would read
-                // every moved level as an add/remove (inflated OFI), so only deltas feed book flow
-                let before = (!*snapshot).then(|| near(&v.book, FLOW_BAND * 2.0));
+                // Some feeds send a full replacement for every book change. Use the first
+                // snapshot as the session baseline, then diff later snapshots while the prior
+                // book is fresh. After a stale gap the next message is treated as a reconnect
+                // baseline; the event format has no explicit connection identifier.
+                let reset = !v.book_started || m.recv.saturating_sub(v.book_fresh) > STALE_MS;
+                let before = (!reset).then(|| near(&v.book, FLOW_BAND * 2.0));
                 v.book.apply(*snapshot, bids, asks);
+                v.book_started = true;
+                v.book_fresh = m.recv;
                 v.fresh = m.recv;
                 if let Some(f) = before.and_then(|b| book_flow(&b, &v.book)) {
                     for k in [(Some(ex), mk), (None, mk)] { if let Some(b) = series.entry(k).or_default().at(ts) { b.flow += f; } }
@@ -1871,18 +1880,27 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_resets_book_flow() {
+    fn recurring_snapshots_feed_book_flow_and_stale_snapshots_reset() {
         let mut a = Agg::default();
         a.on(&msg(Exchange::Binance, Market::Perp, "X", 1, Event::Book { snapshot: true, bids: vec![(100.0, 5.0)], asks: vec![(100.1, 4.0)] }));
-        // a snapshot replaces the book: no add/remove is inferred from the old levels
+        assert!(a.series.get(&(Some(Exchange::Binance), Market::Perp)).is_none());
+        // The first snapshot establishes a baseline, while a recurring full snapshot is diffed.
         a.on(&msg(Exchange::Binance, Market::Perp, "X", 2, Event::Book { snapshot: true, bids: vec![(100.0, 1.0)], asks: vec![(100.1, 0.5)] }));
         let flow = |a: &Agg| a.series.get(&(Some(Exchange::Binance), Market::Perp)).and_then(|s| s.bars.back()).map(|b| b.flow);
-        assert!(flow(&a).is_none());
-        // a delta still does
+        let f = flow(&a).unwrap();
+        assert_eq!((f.rm_bid, f.rm_ask), (4.0, 3.5));
+        // Deltas still contribute against the most recent snapshot.
         a.on(&msg(Exchange::Binance, Market::Perp, "X", 3, Event::Book { snapshot: false, bids: vec![(100.0, 2.0)], asks: vec![(100.1, 1.0)] }));
         let f = flow(&a).unwrap();
-        assert_eq!((f.rm_bid, f.rm_ask), (0.0, 0.0));
         assert_eq!((f.add_bid, f.add_ask), (1.0, 0.5));
+
+        // A snapshot after a stale book gap is a new session baseline, not an OFI event.
+        let mut reconnect = msg(Exchange::Binance, Market::Perp, "X", BAR_MS, Event::Book {
+            snapshot: true, bids: vec![(100.0, 3.0)], asks: vec![(100.1, 2.0)],
+        });
+        reconnect.recv = STALE_MS + 4;
+        a.on(&reconnect);
+        assert!(a.series.get(&(Some(Exchange::Binance), Market::Perp)).unwrap().bars.iter().all(|b| b.t != BAR_MS));
     }
 
     #[test]

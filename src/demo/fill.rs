@@ -306,16 +306,20 @@ impl Sim {
         self.tidy(o.ex, &o.req.symbol, now);
     }
 
-    /// A TP/SL fired: a market close of its size (None = the whole side) at the taker fee, shown in
-    /// the order history as a market order; the record goes.
+    /// A TP/SL fired: a market close or a resting limit close at its stored limit price.
     fn close_tpsl(&mut self, t: &TpSl, px: f64, book: Option<Levels>, now: i64) {
         self.record(now, EvKind::Cancel { id: t.id.clone() });
         let held = self.held(t.ex, &t.symbol, t.pos);
         let qty = t.qty.map_or(held, |q| q.min(held));
         if qty <= 0.0 { return; }
-        let req = OrderReq { symbol: t.symbol.clone(), pos: t.pos, close: true, kind: Kind::Market, qty, client_id: None, attach: None };
+        let kind = t.limit_px.map_or(Kind::Market, |price| Kind::Limit { price, tif: Tif::Gtc });
+        let req = OrderReq { symbol: t.symbol.clone(), pos: t.pos, close: true, kind, qty, client_id: None, attach: None };
         let o = DemoOrder { id: t.id.clone(), ex: t.ex, market: Market::Perp, req, filled: 0.0, avg: 0.0, ts: now, dir: 0 };
-        let levels = self.sweep(o.req.side() == Side::Buy, qty, px, book);
+        let buy = o.req.side() == Side::Buy;
+        let levels = match o.req.kind {
+            Kind::Limit { price, .. } => book.map_or(vec![], |b| take(if buy { b.asks } else { b.bids }, qty, Some(price), buy)),
+            _ => self.sweep(buy, qty, px, book),
+        };
         self.record(now, EvKind::Place { o: o.clone() });
         self.fill(&o, &levels, false, now);
         self.tidy(t.ex, &t.symbol, now);
@@ -543,7 +547,7 @@ mod tests {
         let mut s = demo();
         s.record(1, fill(BY, BTC, Buy, Buy, 100.0, 1.0, 0.0));
         s.marks.insert((BY, BTC.into()), 100.0);
-        let t = |id: &str, take_profit, trigger_px, trigger| TpSl { id: id.into(), ex: BY, symbol: BTC.into(), pos: Buy, take_profit, trigger_px, qty: None, trigger };
+        let t = |id: &str, take_profit, trigger_px, trigger| TpSl { id: id.into(), ex: BY, symbol: BTC.into(), pos: Buy, take_profit, trigger_px, qty: None, trigger, limit_px: None };
         assert!(s.set_tpsl(t("bad", true, 95.0, Trigger::Mark), 2).is_err());
         assert!(s.set_tpsl(TpSl { ex: Exchange::Okx, ..t("okx", true, 110.0, Trigger::Mark) }, 2).is_err());
         s.set_tpsl(t("tp", true, 110.0, Trigger::Mark), 2).unwrap();

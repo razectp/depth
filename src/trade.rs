@@ -346,7 +346,7 @@ pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
     // XAU = Hyperliquid xyz:GOLD) or whose same-name market is another asset is refused, never
     // sent to the wrong instrument
     // ponytail: alias-aware order entry (HIP-3 asset ids, positions mapped back) not built yet
-    let base = symbol.strip_suffix("USDT").unwrap_or(symbol);
+    let base = rule_base_for_alias_guard(ex, symbol);
     match crate::alias::venue_base(ex, crate::Market::Perp, base) {
         Some(b) if b.eq_ignore_ascii_case(base) => {}
         Some(b) => anyhow::bail!("{base} trades as {b} on {ex:?}; order entry for renamed markets is not supported yet"),
@@ -362,6 +362,14 @@ pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
         Exchange::Hyperliquid => hyperliquid::rules(symbol).await,
         Exchange::Lighter => lighter::rules(symbol).await,
         _ => bail!("{ex:?} trading not implemented"),
+    }
+}
+
+fn rule_base_for_alias_guard(ex: Exchange, symbol: &str) -> &str {
+    if ex == Exchange::Bybit {
+        symbol.strip_suffix("USDT").or_else(|| symbol.strip_suffix("USDC")).unwrap_or(symbol)
+    } else {
+        symbol.strip_suffix("USDT").unwrap_or(symbol)
     }
 }
 
@@ -1226,6 +1234,15 @@ fn is_usd(coin: &str) -> bool { matches!(coin, "USDT" | "USDC" | "USD" | "USDE" 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn bybit_usdc_symbol_uses_the_base_for_alias_guard() {
+        assert_eq!(rule_base_for_alias_guard(Exchange::Bybit, "BTCUSDC"), "BTC");
+        assert_eq!(rule_base_for_alias_guard(Exchange::Bybit, "BTCUSDT"), "BTC");
+        assert_eq!(rule_base_for_alias_guard(Exchange::Binance, "BTCUSDC"), "BTCUSDC");
+    }
+
     #[test]
     fn closes_get_the_time_their_position_opened() {
         let fill = |ts: i64, side: Side, qty: f64| Fill { ex: Exchange::Binance, id: ts.to_string(), symbol: "A".into(), side, price: 1.0, qty, fee: 0.0, realized: None, ts };
@@ -1281,7 +1298,6 @@ mod tests {
         assert_eq!(ceil_step(0.2, 1.0, 1.0), 1.0);
     }
 
-    use super::*;
     use super::binance::{binance_algo_params, binance_fills, binance_params, binance_universal};
     use super::bybit::{bybit_body, bybit_fills, bybit_opt_body, bybit_trailing_body};
 
@@ -1672,8 +1688,9 @@ mod tests {
             assert!(now(spot::margin_orders(*ex, &k, "BTCUSDT")).unwrap().is_empty() && now(spot::margin_balances(*ex, &k)).unwrap().is_empty());
             assert!(now(spot::borrow_rates(*ex, &k, &["BTC"])).unwrap().is_empty());
             let sr = Rules { min_notional: 0.0, ..r };
-            let id = now(spot::place(*ex, &k, "DEMOTESTUSDT", Side::Buy, Kind::Limit { price: 1_000.0, tif: Tif::Gtc }, 0.01, &sr, 2_000.0, None)).unwrap();
-            now(spot::cancel(*ex, &k, "DEMOTESTUSDT", &id, false)).unwrap();
+            let submitted = now(spot::place(*ex, &k, "DEMOTESTUSDT", Side::Buy, Kind::Limit { price: 1_000.0, tif: Tif::Gtc }, 0.01, &sr, 2_000.0, None)).unwrap();
+            assert!(matches!(submitted.repay, spot::RepayOutcome::NotRequested));
+            now(spot::cancel(*ex, &k, "DEMOTESTUSDT", &submitted.id, false)).unwrap();
             assert!(now(spot::place(*ex, &k, "DEMOTESTUSDT", Side::Buy, Kind::Market, 0.01, &sr, 2_000.0, Some(spot::Effect::Borrow))).unwrap_err().to_string().contains("demo"));
         }
         let req = OrderReq { symbol: "BTCUSDT".into(), pos: Side::Buy, close: false, kind: Kind::Market, qty: 1.0, client_id: None, attach: None };

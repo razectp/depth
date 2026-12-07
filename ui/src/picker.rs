@@ -449,6 +449,7 @@ mod tests {
     fn search_keeps_usdt_and_usdc_apart() {
         let t = vec![tkq("BTC", "USDT", 10.0), tkq("BTC", "USDC", 4.0), tkq("ETH", "USDT", 8.0), tkq("ETH", "USDC", 2.0)];
         let lab = |r: Vec<&Ticker>| r.iter().map(|t| pair_label(&t.base, &t.quote)).collect::<Vec<_>>().join(",");
+        assert_ne!(row_id(&t[0]), row_id(&t[1]), "same base in different quotes must keep separate picker keys");
         assert_eq!(lab(rank(&t, "", None, None, (Col::Vol, false))), "BTC/USDT,ETH/USDT,BTC/USDC,ETH/USDC");
         assert_eq!(lab(rank(&t, "btc", None, None, (Col::Vol, false))), "BTC/USDT,BTC/USDC");
         assert_eq!(lab(rank(&t, "usdc", None, None, (Col::Vol, false))), "BTC/USDC,ETH/USDC");
@@ -457,6 +458,8 @@ mod tests {
         assert_eq!(lab(rank(&t, "btcusdt", None, None, (Col::Vol, false))), "BTC/USDT");
         assert_eq!(lab(rank(&t, "btc/usdt", None, None, (Col::Vol, false))), "BTC/USDT");
         let favs = vec!["BTC".to_string()];
+        assert_eq!(fav_id("BTC", "USDT"), "BTC", "legacy bare favorites still mean USDT");
+        assert_eq!(fav_id("BTC", "USDC"), "BTC/USDC");
         assert_eq!(lab(rank(&t, "", Some(&favs), None, (Col::Vol, false))), "BTC/USDT");
         assert_eq!(selected_pair("BTC"), ("BTC".into(), "USDT".into()));
         assert_eq!(selected_pair("btc/usdc"), ("BTC".into(), "USDC".into()));

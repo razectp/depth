@@ -594,7 +594,7 @@ mod tests {
             b(2, 3, by(Buy, Buy, 102.0, 1.0, 0.1)),
             a(3, 3, by(Sell, Sell, 101.0, 3.0, 0.1)),
             b(3, 3, EvKind::Funding { ex: Exchange::Bybit, symbol: BTC.into(), pos: Sell, rate: 0.0001, amount: 0.0101 }),
-            a(4, 4, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Sell, take_profit: true, trigger_px: 90.0, qty: None, trigger: Default::default() } }),
+            a(4, 4, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Sell, take_profit: true, trigger_px: 90.0, qty: None, trigger: Default::default(), limit_px: None } }),
         ];
         let once = Sim::replay("a", log.clone());
         let mut shuffled = log.clone();
@@ -624,7 +624,7 @@ mod tests {
         let o = DemoOrder { id: "o".into(), ex: Exchange::Okx, market: Market::Spot, req: OrderReq { symbol: BTC.into(), pos: Sell, close: false,
             kind: Kind::Stop { trigger: 1e-7, limit: Some(3.0), by_mark: false }, qty: 1.0 / 3.0, client_id: Some("c".into()), attach: None }, filled: 0.0, avg: 0.0, ts: 2, dir: -1 };
         s.record(2, EvKind::Place { o });
-        s.record(3, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: false, trigger_px: 90.5, qty: Some(0.5), trigger: trade::tpsl::Trigger::Last } });
+        s.record(3, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: false, trigger_px: 90.5, qty: Some(0.5), trigger: trade::tpsl::Trigger::Last, limit_px: None } });
         for e in &s.pending { assert_eq!(Ev::from_row(&e.row()).as_ref(), Some(e)); }
         let r = s.pending[1].row();
         assert_eq!((r.kind.as_str(), r.seq, r.device.as_str()), ("Fill", 2, "a"));
@@ -638,7 +638,7 @@ mod tests {
         let mut s = sim(1000.0);
         s.record(1, by(Buy, Buy, 100.0, 1.0, 0.1));
         s.record(1, EvKind::Leverage { ex: Exchange::Bybit, symbol: BTC.into(), lev: 3.0 });
-        s.record(2, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: true, trigger_px: 120.0, qty: None, trigger: Default::default() } });
+        s.record(2, EvKind::TpSl { t: TpSl { id: "t".into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: true, trigger_px: 120.0, qty: None, trigger: Default::default(), limit_px: None } });
         s.reset(500.0, 3);
         assert!(s.pos.is_empty() && s.tpsl.is_empty() && s.fills.is_empty() && s.hist.is_empty() && s.cash == 500.0);
         assert_eq!(s.lev(Exchange::Bybit, BTC), 3.0);
@@ -661,7 +661,7 @@ mod tests {
         s.apply(&dup);
         assert_eq!(snap(&s), before);
         // a whole-position TP replaces the previous one; partial levels add up
-        let t = |id: &str, qty| EvKind::TpSl { t: TpSl { id: id.into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: true, trigger_px: 120.0, qty, trigger: Default::default() } };
+        let t = |id: &str, qty| EvKind::TpSl { t: TpSl { id: id.into(), ex: Exchange::Bybit, symbol: BTC.into(), pos: Buy, take_profit: true, trigger_px: 120.0, qty, trigger: Default::default(), limit_px: None } };
         for k in [t("w1", None), t("w2", None), t("p1", Some(0.5)), t("p2", Some(0.5))] { s.record(3, k); }
         assert_eq!(s.tpsl.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["w2", "p1", "p2"]);
         // leverage bounds and the extra margin a lower leverage needs
