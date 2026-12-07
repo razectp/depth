@@ -63,8 +63,18 @@ pub(super) async fn binance_at(k: &Keys, base: &str, method: reqwest::Method, pa
     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let body = r.text().await?;
     ws::note_limit(&url, st.as_u16(), retry_after, &body);
-    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    if !st.is_success() { bail!("binance {path}: {} ({})", v["msg"].as_str().unwrap_or("?"), v["code"]); }
+    answer(st.is_success(), st.as_u16(), path, &body)
+}
+
+/// One Binance answer: the venue's error for a non-2xx, an error for a 2xx whose body cannot be
+/// read (the request may still have executed: `is_unknown_outcome`), else the JSON value.
+fn answer(ok: bool, http: u16, path: &str, body: &str) -> Result<Value> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !ok {
+        let why = if v.is_null() { format!("HTTP {http}: {}", snippet(body)) } else { format!("{} ({})", v["msg"].as_str().unwrap_or("?"), v["code"]) };
+        bail!("binance {path}: {why}");
+    }
+    if v.is_null() { bail!("binance {path}: HTTP {http} with an unreadable answer: {}", snippet(body)); }
     Ok(v)
 }
 
@@ -148,7 +158,10 @@ pub fn binance_twap_params(req: &OrderReq, mode: Mode, qty: &str, minutes: u32, 
 
 pub async fn place_twap(k: &Keys, req: &OrderReq, r: &Rules, ref_px: f64, mode: Mode, minutes: u32, limit: Option<f64>) -> Result<String> {
     let qty = fmt_step(req.qty, r.step, true);
-    let notional = qty.parse::<f64>().unwrap_or(0.0) * limit.unwrap_or(ref_px);
+    let q: f64 = qty.parse()?;
+    let mark = limit.unwrap_or(ref_px);
+    if !(q.is_finite() && q > 0.0 && mark.is_finite() && mark > 0.0) { bail!("binance: invalid TWAP size {qty} or price {mark}"); }
+    let notional = q * mark;
     if notional < 1_000.0 { bail!("binance: a TWAP needs at least 1,000 USDT notional (this is {notional:.0})"); }
     let id = format!("t1twap{}", crate::now_ms());
     let lim = limit.map(|l| fmt_step(l, r.tick, false));
@@ -189,7 +202,8 @@ pub async fn place_algo(k: &Keys, req: &OrderReq, r: &Rules, ref_px: f64, mode: 
 }
 
 pub async fn place(k: &Keys, req: &OrderReq, _r: &Rules, _ref_px: f64, mode: Mode, qty: &str, px: Option<&str>) -> Result<String> {
-    Ok(binance(k, reqwest::Method::POST, "/fapi/v1/order", &binance_params(req, mode, &qty, px.as_deref())).await?["orderId"].to_string())
+    let v = binance(k, reqwest::Method::POST, "/fapi/v1/order", &binance_params(req, mode, &qty, px.as_deref())).await?;
+    order_id(&v, "orderId").map_err(|e| e.context(format!("binance /fapi/v1/order: {v}")))
 }
 
 pub async fn can_trade(k: &Keys) -> Result<Option<bool>> {
@@ -344,8 +358,10 @@ pub(super) async fn listen_key(k: &Keys, pm: bool, method: reqwest::Method) -> R
     let body = r.text().await?;
     ws::note_limit(&url, st, None, &body);
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    if !(200..300).contains(&st) { bail!("binance listenKey: {} ({})", v["msg"].as_str().unwrap_or(&body), v["code"]); }
-    Ok(v["listenKey"].as_str().unwrap_or_default().to_string())
+    if !(200..300).contains(&st) { bail!("binance listenKey: {} ({})", v["msg"].as_str().unwrap_or("?"), v["code"]); }
+    // a 2xx without the key (unreadable body) is an error: an empty key would only fail the stream auth later
+    let key = v["listenKey"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("binance listenKey: no key in the answer: {}", snippet(&body)))?;
+    Ok(key.to_string())
 }
 
 pub async fn stream(k: Keys, tx: AccTx) {
@@ -664,6 +680,20 @@ async fn binance_usd_prices() -> Result<std::collections::HashMap<String, f64>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_answers_are_errors() {
+        // a 2xx body that is not JSON must not come back as Value::Null (a "null" order id)
+        assert!(answer(true, 200, "/x", "<html>gateway</html>").is_err());
+        assert!(answer(true, 200, "/x", "null").is_err());
+        assert!(is_unknown_outcome(&answer(true, 200, "/x", "").unwrap_err()));
+        assert_eq!(answer(true, 200, "/x", r#"{"orderId": 7}"#).unwrap()["orderId"], 7);
+        // a venue refusal keeps its code and message; an HTML error keeps the status and a preview
+        let e = answer(false, 400, "/x", r#"{"code":-2019,"msg":"Margin is insufficient."}"#).unwrap_err();
+        assert!(e.to_string().contains("Margin is insufficient. (-2019)"), "{e}");
+        let e = answer(false, 502, "/x", "<html>bad gateway</html>").unwrap_err();
+        assert!(e.to_string().contains("HTTP 502") && is_unknown_outcome(&e), "{e}");
+    }
 
     #[test]
     fn binance_twap_params_by_mode() {

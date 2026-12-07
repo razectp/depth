@@ -35,7 +35,7 @@ impl App {
         let nowms = now_ms();
 
         let ex = self.trade.ex;
-        let symbol = trade::symbol(&self.eng.base);
+        let symbol = self.eng.symbol();
         let bbo = a.venues.get(&(ex, Market::Perp)).and_then(|v| match (v.book.best_bid(), v.book.best_ask()) {
             (Some(b), Some(k)) => Some((b.0, k.0)),
             _ => v.bbo.map(|[b, _, k, _]| (b, k)),
@@ -43,7 +43,7 @@ impl App {
         // the order venue's own perp: mark, index, funding (Binance-style header), plus 24h stats of the base
         let tv = a.venues.get(&(ex, Market::Perp));
         let fund = self.eng.funding.lock().unwrap().get(&(ex, symbol.clone())).copied();
-        let tk = self.eng.tickers.lock().unwrap().iter().find(|t| t.base == self.eng.base).cloned();
+        let tk = self.eng.tickers.lock().unwrap().iter().find(|t| t.base == self.eng.base && t.quote.eq_ignore_ascii_case(&self.eng.quote)).cloned();
         let header = json!({
             "price": a.mid(book_market), "oi": oi, "oi_usd": oi_usd,
             "venue": ex_name(ex), "mark": tv.and_then(|v| v.mark), "index": tv.and_then(|v| v.index),
@@ -218,6 +218,7 @@ impl App {
         let exv = || parse_ex(&v["ex"]).ok_or("unknown venue");
         match v["op"].as_str().unwrap_or_default() {
             "set_base" => { let b = s("base").to_uppercase(); if !b.is_empty() && b != self.eng.base { self.pending_base = Some(b); } }
+            "set_quote" => { let q = s("quote").to_uppercase(); if matches!(q.as_str(), "USDT" | "USDC") { self.pending_quote = Some(q); } }
             "set_mode" => { if let Some(m) = Market::parse(&s("mode")) { self.pending_mode = Some(m); } }
             "set_trade_venue" => { let e = exv()?; if !trade::TRADABLE.contains(&e) { return Err("not tradable".into()); } self.trade.ex = e; self.route.fixed = e; }
             "cache_size" => return Ok(json!({"bytes": depth::sys::cache_bytes()})),
@@ -327,7 +328,7 @@ impl App {
             }
             "kill" => {
                 // closes of the symbol on screen through the slippage cap: the planner prices them from each venue's own book
-                let sym = trade::symbol(&self.eng.base);
+                let sym = self.eng.symbol();
                 let ps: Vec<trade::Position> = self.eng.account.lock().unwrap().positions.iter().filter(|p| p.symbol == sym && p.qty > 0.0).cloned().collect();
                 let capped = ps.iter().filter_map(|p| {
                     let req = OrderReq { symbol: p.symbol.clone(), pos: p.side, close: true, kind: Kind::Market, qty: p.qty, client_id: None, attach: None };
@@ -397,15 +398,15 @@ impl App {
                     let ref_px = self.eng.agg.lock().unwrap().venues.get(&(ex, Market::Perp)).and_then(|v| v.mid()).unwrap_or(0.0);
                     self.eng.start_native_twap(ex, req, minutes.round() as u32, f("limit").filter(|l| *l > 0.0), v["randomize"].as_bool().unwrap_or(false), ref_px, ctx)?
                 } else {
-                    self.eng.start_twap(ex, req, minutes, v["slices"].as_u64().unwrap_or(10) as usize, f("max_slip_bps").unwrap_or(10.0), f("limit").filter(|l| *l > 0.0), ctx)?
+                    self.eng.start_twap(ex, req, minutes, v["slices"].as_u64().unwrap_or(10).clamp(1, depth::algo::TWAP_MAX_SLICES as u64) as usize, f("max_slip_bps").unwrap_or(10.0), f("limit").filter(|l| *l > 0.0), ctx)?
                 };
                 return Ok(json!({"id": id}));
             }
             "cancel_algo" => self.eng.cancel_algo(v["id"].as_u64().ok_or("id")?),
-            "leverage_max" => self.eng.load_max_leverage(self.trade.ex, trade::symbol(&self.eng.base), ctx),
+            "leverage_max" => self.eng.load_max_leverage(self.trade.ex, self.eng.symbol(), ctx),
             "set_leverage" => {
                 let lev = v["leverage"].as_u64().ok_or("leverage")? as u32;
-                self.eng.set_leverage(self.trade.ex, trade::symbol(&self.eng.base), lev, ctx);
+                self.eng.set_leverage(self.trade.ex, self.eng.symbol(), lev, ctx);
             }
             "load_history" => self.eng.load_history(ctx),
             "load_wallets" => self.eng.load_wallets(exv()?, ctx),
@@ -461,7 +462,7 @@ impl App {
             _ => Kind::Limit { price, tif },
         };
         if matches!(kind, Kind::Limit { .. }) && !(price > 0.0) { return Err("price must be positive".into()); }
-        Ok(OrderReq { symbol: trade::symbol(&self.eng.base), pos, close: v["close"].as_bool().unwrap_or(false), kind, qty, client_id: None, attach: None })
+        Ok(OrderReq { symbol: self.eng.symbol(), pos, close: v["close"].as_bool().unwrap_or(false), kind, qty, client_id: None, attach: None })
     }
 
     /// A close on the position's venue. At market it goes through the planner's slippage cap (a
@@ -470,7 +471,7 @@ impl App {
     /// out as a plain market close and the order log says so. Limit closes go out as they are.
     fn close(&self, e: Exchange, req: OrderReq, mark: f64, ctx: &egui::Context) {
         if req.kind == Kind::Market {
-            let why = if req.symbol != trade::symbol(&self.eng.base) { "no live book for this symbol".to_string() } else {
+            let why = if req.symbol != self.eng.symbol() { "no live book for this symbol".to_string() } else {
                 match self.plan_at(&req, Some(e), false) {
                     Ok(p) if !p.legs.is_empty() => { for leg in p.legs { self.eng.submit(leg.ex, leg.req, leg.ref_px, ctx); } return; }
                     Ok(_) => "nothing to close".into(),

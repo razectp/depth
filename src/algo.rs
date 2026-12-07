@@ -20,10 +20,15 @@ pub fn scaled(total: f64, from: f64, to: f64, n: usize, skew: f64, tick: f64, st
     }).collect()
 }
 
+/// Most children one TWAP may send: each is a venue order and every size is planned up front,
+/// so the count is clamped before anything is allocated.
+pub const TWAP_MAX_SLICES: usize = 200;
+
 /// Sizes of `slices` TWAP children summing to `total` (floored to `step`; the remainder goes
 /// to the last slice so nothing is lost to rounding).
 pub fn twap_slices(total: f64, slices: usize, step: f64) -> Vec<f64> {
     if slices == 0 || !(total > 0.0) { return vec![]; }
+    let slices = slices.min(TWAP_MAX_SLICES);
     let floor = |v: f64| if step > 0.0 { (v / step + 1e-9).floor() * step } else { v };
     let each = floor(total / slices as f64);
     let mut v = vec![each; slices];
@@ -74,6 +79,10 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{s:?}");
         assert!(twap_slices(1.0, 0, 0.001).is_empty());
+        // a huge count is clamped before the sizes are allocated
+        let capped = twap_slices(1.0, usize::MAX, 0.001);
+        assert_eq!(capped.len(), TWAP_MAX_SLICES);
+        assert!((capped.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{capped:?}");
         // buy: ask + 10 bp, capped by the limit; above the limit: wait
         assert!((twap_price(true, 99.0, 100.0, 10.0, None).unwrap() - 100.1).abs() < 1e-9);
         assert_eq!(twap_price(true, 99.0, 100.0, 10.0, Some(100.05)), Some(100.05));

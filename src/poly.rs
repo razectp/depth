@@ -63,11 +63,42 @@ pub fn parse(v: &Value, name: &str, now: i64) -> Vec<Odds> {
     out
 }
 
+/// Alphanumeric words of a lowercase string, with their byte span.
+fn words(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = vec![];
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        if c.is_alphanumeric() { start.get_or_insert(i); }
+        else if let Some(a) = start.take() { out.push((a, i, &s[a..i])); }
+    }
+    if let Some(a) = start { out.push((a, s.len(), &s[a..])); }
+    out
+}
+
+/// Byte offset just past the coin's name, when it is the longest coin name mentioned: whole words
+/// only, so "be" does not match the "be" of "bitcoin be above ...". `q` must be lowercase.
+fn anchor(q: &str, name: &str) -> Option<usize> {
+    let qw = words(q);
+    let mut best: Option<(usize, usize, bool)> = None; // (name length, end offset, is the asked coin)
+    let cands = std::iter::once(name.to_ascii_lowercase()).chain(NAMES.iter().map(|(_, n)| n.to_ascii_lowercase()));
+    for (ci, cand) in cands.enumerate() {
+        let cw: Vec<&str> = cand.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if cw.is_empty() || cw.len() > qw.len() { continue; }
+        if let Some(i) = (0..=qw.len() - cw.len()).find(|&i| qw[i..i + cw.len()].iter().map(|w| w.2).eq(cw.iter().copied())) {
+            let len: usize = cw.iter().map(|w| w.len()).sum();
+            let end = qw[i + cw.len() - 1].1;
+            let is_name = ci == 0;
+            if best.is_none_or(|b| (len, is_name) > (b.0, b.2)) { best = Some((len, end, is_name)); }
+        }
+    }
+    best.and_then(|b| b.2.then_some(b.1))
+}
+
 /// "will the price of bitcoin be above $78,000 on october 31?" -> (Above, 78000);
 /// "will hyperliquid dip to $50 by ...", "... reach / hit $150k ..." -> touch. The keyword must follow the
 /// coin's name (or "<name> be"), so "hyperliquid hip-3 open interest hit $5b" is not a price market.
 fn question(q: &str, name: &str) -> Option<(Kind, f64)> {
-    let after = q.split_once(name)?.1;
+    let after = &q[anchor(q, name)?..];
     let after = after.strip_prefix(" be").unwrap_or(after);
     let (kind, rest) = [(" above $", Kind::Above), (" below $", Kind::Below), (" reach $", Kind::Reach), (" hit $", Kind::Reach), (" dip to $", Kind::Dip), (" fall to $", Kind::Dip)]
         .iter().find_map(|(k, kind)| after.strip_prefix(k).map(|r| (*kind, r)))?;
@@ -153,6 +184,19 @@ mod tests {
         assert_eq!(question("will the price of bitcoin be between $76,000 and $78,000 on october 30?", "bitcoin"), None);
         assert_eq!(question("will hyperliquid hip-3 open interest hit $5b in 2026?", "hyperliquid"), None);
         assert_eq!(question("bitcoin up or down - october 30", "bitcoin"), None);
+    }
+
+    #[test]
+    fn coin_names_match_whole_words_and_the_longest_name_wins() {
+        let btc = "will the price of bitcoin be above $78,000 on october 31?";
+        assert_eq!(question(btc, "bitcoin"), Some((Kind::Above, 78000.0)));
+        // "be" is a whole word there too, but the question is about bitcoin
+        assert_eq!(question(btc, "be"), None);
+        assert_eq!(question("will be above $3?", "be"), Some((Kind::Above, 3.0)));
+        // a ticker inside another word does not match
+        assert_eq!(question("will ethereum be above $4,000?", "eth"), None);
+        // multi-word names match as a token sequence
+        assert_eq!(question("will pump.fun be above $0.5?", "pump.fun"), Some((Kind::Above, 0.5)));
     }
 
     #[test]

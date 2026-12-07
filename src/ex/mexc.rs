@@ -101,7 +101,9 @@ async fn perp_init(sym: &str) -> anyhow::Result<(f64, i64, f64)> {
 async fn spot_depth(e: Emit, sym: String) {
     let name = "mexc spot depth";
     loop {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(i64, i64, i64, Vec<(f64, f64)>, Vec<(f64, f64)>)>();
+        // capped: the buffer only has to cover one REST snapshot, and a stuck request must not
+        // grow it without bound (a full buffer ends the session and resyncs, like Binance depth)
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(i64, i64, i64, Vec<(f64, f64)>, Vec<(f64, f64)>)>(1024);
         let spec = Spec::new(name, "wss://wbs-api.mexc.com/ws")
             .sub(json!({"method": "SUBSCRIPTION", "params": [format!("spot@public.aggre.depth.v3.api.pb@100ms@{sym}")]}).to_string())
             .ping(Duration::from_secs(20), r#"{"method":"PING"}"#);
@@ -111,7 +113,7 @@ async fn spot_depth(e: Emit, sym: String) {
                 let wrap = pb(buf);
                 let Some(m) = wrap.iter().find_map(|(k, v)| match v { Pb::B(b) if *k == 313 => Some(pb(b)), _ => None }) else { return true };
                 let side = |want: u64| m.iter().filter_map(|(k, v)| match v { Pb::B(l) if *k == want => { let l = pb(l); Some((fnum(&l, 1), fnum(&l, 2))) } _ => None }).collect();
-                tx.send((int(&wrap, 6), fnum(&m, 4) as i64, fnum(&m, 5) as i64, side(2), side(1))).is_ok()
+                tx.try_send((int(&wrap, 6), fnum(&m, 4) as i64, fnum(&m, 5) as i64, side(2), side(1))).is_ok()
             }).await;
             if let Err(err) = r { eprintln!("[{name}] {err:#}"); }
         });

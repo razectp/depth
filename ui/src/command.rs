@@ -11,12 +11,12 @@ use depth::{Exchange, Market};
 use eframe::egui::{self, pos2, vec2, Align2, Key, Modifiers, Rect, RichText, Sense};
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Cmd { Base(String), Mode(Market), Tf(i64), Venue(Exchange), Settings(u8) }
+pub enum Cmd { Base { base: String, quote: String }, Mode(Market), Tf(i64), Venue(Exchange), Settings(u8) }
 
 impl Cmd {
     fn label(&self) -> String {
         match self {
-            Cmd::Base(b) => format!("{b}/USDT"),
+            Cmd::Base { base, quote } => super::picker::pair_label(base, quote),
             Cmd::Mode(m) => format!("{m:?}"),
             Cmd::Tf(tf) => TFS.iter().find(|t| t.1 == *tf).map_or(String::new(), |t| t.0.to_uppercase()),
             Cmd::Venue(e) => match e { Exchange::Okx => "OKX".into(), Exchange::Mexc => "MEXC".into(), _ => format!("{e:?}") },
@@ -71,12 +71,21 @@ const SHOWN: usize = 8;
 /// and a venue that is only a partial match follows the coins of its tier ("hyp" is HYPE, not Hyperliquid).
 fn candidates(word: &str, tickers: &[Ticker]) -> Vec<Cmd> {
     let w = word.to_uppercase();
-    let coin = w.strip_suffix("/USDT").or(w.strip_suffix("USDT")).filter(|c| !c.is_empty()).unwrap_or(&w);
-    let mut c: Vec<(u8, u8, f64, Cmd)> = keywords().into_iter()
-        .filter_map(|(k, cmd)| score(&w, &k).filter(|s| *s == 0 || w.len() >= 3).map(|s| (s, if s > 0 && matches!(cmd, Cmd::Venue(_)) { 2 } else { 0 }, 0.0, cmd)))
-        .chain(tickers.iter().filter_map(|t| score(coin, &t.base).map(|s| (s, 1, -t.quote_vol, Cmd::Base(t.base.clone())))))
+    let (coin, quote) = super::picker::named_quote(&w);
+    let mut c: Vec<(u8, u8, u8, f64, Cmd)> = keywords().into_iter()
+        .filter_map(|(k, cmd)| score(&w, &k).filter(|s| *s == 0 || w.len() >= 3).map(|s| (s, if s > 0 && matches!(cmd, Cmd::Venue(_)) { 2 } else { 0 }, 0, 0.0, cmd)))
+        .chain(tickers.iter().filter(|t| match quote {
+            Some(q) => t.quote.eq_ignore_ascii_case(q) || (q == "USDT" && t.quote.is_empty()),
+            None => !t.quote.eq_ignore_ascii_case("USDC"),
+        }).filter_map(|t| {
+            if coin.is_empty() { return None; }
+            score(&coin, &t.base).map(|s| {
+                let q = if t.quote.eq_ignore_ascii_case("USDC") { "USDC" } else { "USDT" };
+                (s, 1, if q == "USDC" { 1 } else { 0 }, -t.quote_vol, Cmd::Base { base: t.base.clone(), quote: q.into() })
+            })
+        }))
         .collect();
-    c.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2)));
+    c.sort_by(|x, y| (x.0, x.1, x.2).cmp(&(y.0, y.1, y.2)).then(x.3.total_cmp(&y.3)));
     let mut out: Vec<Cmd> = Vec::with_capacity(SHOWN);
     for (.., cmd) in c {
         if out.len() == SHOWN { break; }
@@ -108,12 +117,12 @@ fn row(ui: &mut egui::Ui, c: &Cmd, sel: bool, tickers: &[Ticker]) -> egui::Respo
     let ic = Rect::from_center_size(pos2(r.left() + 16.0, y), vec2(18.0, 18.0));
     let name = if sel { fg_strong() } else { fg() };
     match c {
-        Cmd::Base(b) => {
-            coin_icon(ui, b, ic);
+        Cmd::Base { base, quote } => {
+            coin_icon(ui, base, ic);
             let p = ui.painter();
-            let x = p.text(pos2(r.left() + 34.0, y), Align2::LEFT_CENTER, b, prop_m(12.5), name).right();
-            p.text(pos2(x + 1.0, y), Align2::LEFT_CENTER, "/USDT", prop(12.0), dim());
-            if let Some(t) = tickers.iter().find(|t| &t.base == b) {
+            let x = p.text(pos2(r.left() + 34.0, y), Align2::LEFT_CENTER, base, prop_m(12.5), name).right();
+            p.text(pos2(x + 1.0, y), Align2::LEFT_CENTER, format!("/{quote}"), prop(12.0), dim());
+            if let Some(t) = tickers.iter().find(|t| &t.base == base && (t.quote.eq_ignore_ascii_case(quote) || (quote == "USDT" && t.quote.is_empty()))) {
                 p.text(pos2(r.left() + 290.0, y), Align2::RIGHT_CENTER, fmt_px(t.last), mono_m(12.5), fg());
                 p.text(pos2(r.left() + 370.0, y), Align2::RIGHT_CENTER, format!("{:+.2}%", t.chg_pct), mono_m(12.5), if t.chg_pct >= 0.0 { up() } else { dn() });
                 p.text(pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, big(t.quote_vol), mono(12.0), mu());
@@ -214,8 +223,10 @@ pub fn help(ctx: &egui::Context, open: &mut bool, binds: &[Binding]) {
 mod tests {
     use super::*;
 
-    fn tk(b: &str, v: f64) -> Ticker { Ticker { base: b.into(), last: 1.0, chg_pct: 0.0, quote_vol: v, high: 0.0, low: 0.0, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None } }
-    fn base(b: &str) -> Cmd { Cmd::Base(b.into()) }
+    fn tk(b: &str, v: f64) -> Ticker { tkq(b, "USDT", v) }
+    fn tkq(b: &str, q: &str, v: f64) -> Ticker { Ticker { base: b.into(), quote: q.into(), last: 1.0, chg_pct: 0.0, quote_vol: v, high: 0.0, low: 0.0, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None } }
+    fn base(b: &str) -> Cmd { Cmd::Base { base: b.into(), quote: "USDT".into() } }
+    fn base_q(b: &str, q: &str) -> Cmd { Cmd::Base { base: b.into(), quote: q.into() } }
 
     #[test]
     fn words_become_commands() {
@@ -264,6 +275,12 @@ mod tests {
         assert_eq!(parse("so ", &t, 1), Ok(vec![base("SOL")]));
         assert_eq!(parse("sox perp", &t, 0), Ok(vec![base("SOXL"), Cmd::Mode(Market::Perp)]));
         assert_eq!(parse("so", &t, 7), Ok(vec![base("SOL")]));
+        let both = vec![tkq("BTC", "USDT", 9.0), tkq("BTC", "USDC", 4.0), tk("ETH", 5.0)];
+        assert_eq!(parse("btc", &both, 0), Ok(vec![base("BTC")]));
+        assert_eq!(parse("BTCUSDC", &both, 0), Ok(vec![base_q("BTC", "USDC")]));
+        assert_eq!(parse("btc/usdc", &both, 0), Ok(vec![base_q("BTC", "USDC")]));
+        assert_eq!(parse("BTCUSDT", &both, 0), Ok(vec![base("BTC")]));
+        assert_eq!(parse("eth perp 1h bybit", &both, 0), Ok(vec![base("ETH"), Cmd::Mode(Market::Perp), Cmd::Tf(60), Cmd::Venue(Exchange::Bybit)]));
         assert!(!one_typo(b"BTC", b"BTC"));
         assert!(!one_typo(b"BTC", b"ETH"));
     }

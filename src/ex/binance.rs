@@ -83,11 +83,17 @@ pub fn spawn_trades(sub: &Sub, tx: Tx) -> JoinHandle<()> {
 /// per connection), validated with Binance's sequencing rules. Futures: each event's `pu` must
 /// equal the previous `u`; spot: `U` must be previous `u + 1`. Any gap resyncs from scratch.
 async fn diff_depth(e: Emit, sym: String, name: String, url: String, snap_url: String, futures: bool) {
+    // depth events buffered while the snapshot is fetched: bounded, and a full buffer ends the
+    // session so the next pass resnapshots instead of growing without bound
+    const BUFFER: usize = 1024;
     loop {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(BUFFER);
         let spec = Spec::new(name.clone(), url.clone());
         let session = tokio::spawn(async move {
-            let r = ws::once(&spec, move |f| match unwrap(f) { Some((_, d)) => tx.send(d).is_ok(), None => true }).await;
+            let r = ws::once(&spec, move |f| match unwrap(f) {
+                Some((_, d)) => tx.try_send(d).is_ok(),
+                None => true,
+            }).await;
             if let Err(err) = r { eprintln!("[{}] {err:#}", spec.name); }
         });
         // the snapshot must be newer than the first buffered event: wait for one first
@@ -308,4 +314,27 @@ fn series(it: impl Iterator<Item = (i64, f64)>) -> anyhow::Result<Vec<(i64, f64)
     v.sort_by_key(|x| x.0);
     v.dedup_by_key(|x| x.0);
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_stream_envelope_and_aggressor() {
+        // documented combined-stream shape: {"stream": "<name>", "data": {...}}
+        let f = Frame::Text(r#"{"stream":"btcusdt@trade","data":{"e":"trade","p":"100","q":"1","m":true,"T":5}}"#);
+        let (stream, d) = unwrap(f).unwrap();
+        assert_eq!(stream, "btcusdt@trade");
+        assert_eq!(d["p"], "100");
+        // m = buyer is maker: the taker sold
+        assert_eq!(aggressor(&d["m"]), Side::Sell);
+        assert_eq!(aggressor(&serde_json::json!(false)), Side::Buy);
+    }
+
+    #[test]
+    fn depth_windows_are_contiguous() {
+        assert_eq!(pages(0, 250, 100, 3), vec![(0, 200)]);
+        assert_eq!(pages(0, 350, 100, 3), vec![(0, 200), (300, 350)]);
+    }
 }

@@ -31,7 +31,8 @@ enum PosAct { Market(Value, f64), Limit(Value, f64, f64), Reverse(Value), CloseA
 
 /// Something a table cell or menu asked for, run after the frame's tables are drawn. Amend: an open
 /// order's cell committed (column: 4 price, 5 size, 7 value; the typed number).
-enum Act { Op(Value), Goto(String), Copy(String), Confirm(PosAct), TpSl(Value), Share(Value), Prefill(Value), Transfer(String), Keys, Insure(Value), Amend(Value, usize, f64) }
+enum Act { Op(Value), Goto { base: String, quote: String }, Copy(String), Confirm(PosAct), TpSl(Value), Share(Value), Prefill(Value), Transfer(String), Keys, Insure(Value), Amend(Value, usize, f64) }
+
 
 /// The one open-order cell being edited: row key, column, typed text, whether its field took focus yet.
 struct Edit { key: String, col: usize, text: String, focused: bool }
@@ -108,8 +109,29 @@ fn time(ms: i64) -> String {
     let (m, day) = d.split_once('/').unwrap_or(("", ""));
     format!("{m:0>2}-{day:0>2} {}", hms(ms))
 }
-/// Base asset of a perp ("BTCUSDT") or option ("BTC-25DEC26-105000-P-USDT") symbol.
-fn base_of(symbol: &str) -> &str { let s = symbol.split('-').next().unwrap_or(symbol); s.strip_suffix("USDT").unwrap_or(s) }
+/// Base asset of a perp ("BTCUSDT", "BTCUSDC") or option ("BTC-25DEC26-105000-P-USDT") symbol.
+pub(crate) fn base_of(symbol: &str) -> &str {
+    let s = symbol.split('-').next().unwrap_or(symbol);
+    for q in ["USDT", "USDC"] {
+        if let Some(b) = s.strip_suffix(q) {
+            if !b.is_empty() && b.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) { return b; }
+        }
+    }
+    s
+}
+
+/// Quote of a linear perp symbol. Only an exact `BASEUSDC` (letters and digits) is USDC; anything
+/// else, including options and a slash form, stays on the USDT book the main chart already shows.
+fn quote_of_symbol(symbol: &str) -> &'static str {
+    let s = symbol.split('-').next().unwrap_or(symbol);
+    match s.strip_suffix("USDC") {
+        Some(b) if !b.is_empty() && b.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) => "USDC",
+        _ => "USDT",
+    }
+}
+
+/// Clicking a symbol opens that pair in the main chart: the base, and USDC when the position is a USDC perp.
+fn open_market(symbol: &str) -> Act { Act::Goto { base: base_of(symbol).to_string(), quote: quote_of_symbol(symbol).into() } }
 
 /// Option size protecting a perp position: long puts for a long, long calls for a short, same base.
 fn held_protection(opts: &[Value], base: &str, long: bool) -> f64 {
@@ -275,7 +297,7 @@ fn symbol_cell(ui: &mut Ui, r: Rect, ex: &str, symbol: &str, key: &str, acts: &m
     let resp = ui.interact(hit, ui.id().with(("sym", key)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("{ex} · {} — {}", l("Perp"), l("click to open this market")));
     if resp.hovered() { ui.painter().hline(tr.x_range(), tr.bottom(), egui::Stroke::new(1.0, mu())); }
-    if resp.clicked() { acts.push(Act::Goto(base.to_string())); }
+    if resp.clicked() { acts.push(open_market(symbol)); }
     tr.right()
 }
 
@@ -693,7 +715,8 @@ impl AccountPanel {
         for a in acts {
             match a {
                 Act::Op(v) => { if let Err(e) = call(v) { self.error = Some(e); } }
-                Act::Goto(base) => {
+                Act::Goto { base, quote } => {
+                    let _ = call(json!({"op": "set_quote", "quote": quote}));
                     let _ = call(json!({"op": "set_base", "base": base}));
                     if s(&st["mode"]) != "Perp" { let _ = call(json!({"op": "set_mode", "mode": "Perp"})); }
                 }
@@ -703,8 +726,10 @@ impl AccountPanel {
                 Act::Share(p) => self.share = Some(Share { p, amount: true, prices: true, copied: false, shot: None }),
                 Act::Prefill(p) => {
                     // the order panel trades the current symbol on its venue: move both there first
+                    let symbol = s(&p["symbol"]);
                     let _ = call(json!({"op": "set_trade_venue", "ex": p["ex"]}));
-                    let _ = call(json!({"op": "set_base", "base": base_of(s(&p["symbol"]))}));
+                    let _ = call(json!({"op": "set_quote", "quote": quote_of_symbol(symbol)}));
+                    let _ = call(json!({"op": "set_base", "base": base_of(symbol)}));
                     if s(&st["mode"]) != "Perp" { let _ = call(json!({"op": "set_mode", "mode": "Perp"})); }
                     self.prefill = Some((p, std::time::Instant::now()));
                 }
@@ -1698,6 +1723,27 @@ mod tests {
         assert_eq!((g[0]["n"].as_u64(), g[1]["n"].as_u64(), g[2]["n"].as_u64()), (Some(1), Some(3), Some(1)));
         assert!((g[1]["price"].as_f64().unwrap() - (10.0 + 36.0 + 13.0) / 5.0).abs() < 1e-9 && g[1]["qty"] == 5.0 && g[1]["ts"] == 2_300);
         assert!((g[1]["fee"].as_f64().unwrap() - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usdc_symbol_opens_the_main_chart_on_that_quote() {
+        match open_market("BTCUSDC") {
+            Act::Goto { base, quote } => assert_eq!((base.as_str(), quote.as_str()), ("BTC", "USDC")),
+            _ => panic!("a USDC perp should open in the main chart"),
+        }
+        match open_market("ETHUSDT") {
+            Act::Goto { base, quote } => assert_eq!((base.as_str(), quote.as_str()), ("ETH", "USDT")),
+            _ => panic!("a USDT perp should open in the main chart"),
+        }
+        // an option's head is the base; a slash form is not a linear symbol the connectors subscribe
+        match open_market("BTC-25DEC26-105000-P-USDT") {
+            Act::Goto { base, quote } => assert_eq!((base.as_str(), quote.as_str()), ("BTC", "USDT")),
+            _ => panic!("an option opens its base"),
+        }
+        match open_market("BTC/USDC") {
+            Act::Goto { base, quote } => assert_eq!((base.as_str(), quote.as_str()), ("BTC/USDC", "USDT")),
+            _ => panic!("a slash symbol is not a USDC perp"),
+        }
     }
 
     use super::*;

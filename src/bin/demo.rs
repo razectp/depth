@@ -27,7 +27,7 @@ async fn main() {
 
     demo::set_on(true);
     let agg = Arc::new(Mutex::new(Agg::default()));
-    demo::set_market(agg.clone(), &base, Default::default());
+    demo::set_market(agg.clone(), &base, "USDT", Default::default());
     // the venue's perp feed through the same hook as the engine's pump; every trade price kept
     let prints: Arc<Mutex<Vec<(i64, f64)>>> = Default::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

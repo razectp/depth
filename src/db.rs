@@ -11,10 +11,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static DB: OnceLock<Option<Mutex<Connection>>> = OnceLock::new();
+/// The database file, for the maintenance connection (`hist_clear`'s VACUUM).
+static DB_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 fn db() -> Option<MutexGuard<'static, Connection>> {
     DB.get_or_init(|| {
         let path = std::env::var_os("T1_DB").map(Into::into).or_else(|| Some(crate::sys::data_dir()?.join("depth.db")))?;
+        let _ = DB_PATH.set(path.clone());
         if let Some(d) = std::path::Path::new(&path).parent() { let _ = std::fs::create_dir_all(d); }
         let c = Connection::open(&path).map_err(|e| eprintln!("[db] {e}")).ok()?;
         c.execute_batch(
@@ -66,12 +69,22 @@ pub fn hist_bytes() -> u64 {
 }
 
 /// Drop the whole cache (`days` None) or entries not refreshed for `days`; returns the bytes freed.
+/// VACUUM rewrites the whole file, so it runs on its own connection once the shared one is
+/// released: the other queries (the UI's) are not held behind it. A busy database just keeps the
+/// freed pages for reuse.
 pub fn hist_clear(days: Option<u64>) -> u64 {
-    let Some(c) = db() else { return 0 };
-    let cutoff = days.map_or(i64::MAX, |d| crate::now_ms() - d as i64 * 86_400_000);
-    let n: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(body)), 0) FROM hist WHERE updated < ?1", [cutoff], |r| r.get(0)).unwrap_or(0);
-    let _ = c.execute("DELETE FROM hist WHERE updated < ?1", [cutoff]);
-    if n > 0 { let _ = c.execute_batch("VACUUM"); }
+    let n = {
+        let Some(c) = db() else { return 0 };
+        let cutoff = days.map_or(i64::MAX, |d| crate::now_ms() - d as i64 * 86_400_000);
+        let n: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(body)), 0) FROM hist WHERE updated < ?1", [cutoff], |r| r.get(0)).unwrap_or(0);
+        let _ = c.execute("DELETE FROM hist WHERE updated < ?1", [cutoff]);
+        n
+    };
+    if n > 0 {
+        if let Some(path) = DB_PATH.get() {
+            if let Ok(c) = Connection::open(path) { let _ = c.execute_batch("VACUUM"); }
+        }
+    }
     n as u64
 }
 

@@ -83,8 +83,20 @@ pub(super) async fn gate(k: &Keys, method: reqwest::Method, path: &str, query: &
     let st = r.status();
     let body = r.text().await?;
     ws::note_limit(&url, st.as_u16(), None, &body);
-    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    if !st.is_success() { bail!("gate {path}: {} ({}, HTTP {})", v["message"].as_str().unwrap_or(&body[..body.len().min(200)]), v["label"].as_str().unwrap_or("?"), st.as_u16()); }
+    answer(st.is_success(), st.as_u16(), path, &body)
+}
+
+/// One Gate answer: the venue's error for a non-2xx, an error for a 2xx whose body cannot be read
+/// (the request may still have executed: `is_unknown_outcome`), else the JSON value.
+fn answer(ok: bool, http: u16, path: &str, body: &str) -> Result<Value> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !ok {
+        match v["message"].as_str() {
+            Some(m) => bail!("gate {path}: {m} ({}, HTTP {http})", v["label"].as_str().unwrap_or("?")),
+            None => bail!("gate {path}: HTTP {http}: {}", snippet(body)),
+        }
+    }
+    if v.is_null() { bail!("gate {path}: HTTP {http} with an unreadable answer: {}", snippet(body)); }
     Ok(v)
 }
 
@@ -160,7 +172,9 @@ pub async fn place(k: &Keys, req: &OrderReq, r: &Rules, ref_px: f64, mode: Mode)
     let contracts = (qty.parse::<f64>()? / r.step).round() as i64;
     if contracts <= 0 { bail!("gate: size {qty} is below one contract"); }
     let v = gate(k, reqwest::Method::POST, "/futures/usdt/orders", "", Some(&order_body(req, contracts, px.as_deref())?)).await?;
-    Ok(id_of(&v))
+    let id = id_of(&v);
+    if id.is_empty() || id == "null" { bail!("gate: no order id in the answer: HTTP 2xx: {v}"); }
+    Ok(id)
 }
 
 /// Amend body (FuturesOrderAmendment): `size` is the new total in contracts, filled part included,
@@ -407,7 +421,22 @@ mod tests {
         let (qty, px) = checked(&req, &r, 84000.0).unwrap();
         let contracts = (qty.parse::<f64>().unwrap() / r.step).round() as i64;
         let b = order_body(&req, contracts, px.as_deref()).unwrap();
-        assert_eq!((b["contract"].as_str(), b["size"].as_i64(), b["price"].as_str(), b["tif"].as_str()), (Some("BTC_USDT"), Some(-25), Some("84000.0"), Some("poc")));
+        // a sell's limit price rounds up to the tick (never below the price asked)
+        assert_eq!((b["contract"].as_str(), b["size"].as_i64(), b["price"].as_str(), b["tif"].as_str()), (Some("BTC_USDT"), Some(-25), Some("84000.1"), Some("poc")));
+    }
+
+    #[test]
+    fn unreadable_answers_are_errors() {
+        // a 2xx body that is not JSON must not come back as Value::Null
+        assert!(answer(true, 200, "/x", "").is_err());
+        assert!(answer(true, 200, "/x", "<html>oops</html>").is_err());
+        assert!(is_unknown_outcome(&answer(true, 200, "/x", "null").unwrap_err()));
+        assert_eq!(answer(true, 200, "/x", r#"{"id": 1}"#).unwrap()["id"], 1);
+        // venue errors keep their message and label; an HTML error keeps the status and a preview
+        let e = answer(false, 400, "/x", r#"{"label":"INVALID","message":"bad size"}"#).unwrap_err();
+        assert!(e.to_string().contains("bad size") && e.to_string().contains("INVALID"), "{e}");
+        let e = answer(false, 403, "/x", "denied").unwrap_err();
+        assert!(e.to_string().contains("HTTP 403"), "{e}");
     }
 
     #[test]

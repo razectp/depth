@@ -121,6 +121,9 @@ pub fn plan(req: &OrderReq, venues: &[VenueSnap], acct: &AcctSnap, p: &Policy, n
         let why = (|| -> Result<Cand, String> {
             if let Some(r) = acct.unavailable.get(&ex) { return Err(r.clone()); }
             if !trade::TRADABLE.contains(&ex) { return Err("trading not supported".into()); }
+            // order types the venue does not take (FOK, conditional, trailing, BBO level, TP/SL
+            // attached): never planned as a leg that would fail after the others executed
+            if let Err(e) = trade::accepts(ex, req) { return Err(e.to_string()); }
             let age = now_ms - v.ts_ms;
             if age > p.max_stale_ms { return Err(format!("stale book ({age} ms)")); }
             if v.bids.is_empty() || v.asks.is_empty() { return Err("empty book".into()); }
@@ -258,7 +261,7 @@ pub fn plan(req: &OrderReq, venues: &[VenueSnap], acct: &AcctSnap, p: &Policy, n
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Exchange::{Binance, Bybit, Kraken, Okx};
+    use Exchange::{Binance, Bybit, Hyperliquid, Kraken, Okx};
 
     const NOW: i64 = 1_000_000;
 
@@ -343,6 +346,19 @@ mod tests {
         let r = plan(&req(Kind::Market, 12.0), &v, &a, &Policy { allow_split: false, ..smart() }, NOW, 5).unwrap();
         assert_eq!(r.legs.len(), 1);
         assert_eq!(r.clamped_from, Some(12.0));
+    }
+
+    #[test]
+    fn venue_order_types_are_filtered_in_planning() {
+        // Hyperliquid has no fill-or-kill: the FOK leg never routes there, and it says why
+        let v = [snap(Bybit, BIDS, &[(100.0, 10.0)]), snap(Hyperliquid, BIDS, &[(100.0, 10.0)])];
+        let a = acct(&[Bybit, Hyperliquid]);
+        let r = plan(&req(Kind::Limit { price: 100.0, tif: Tif::Fok }, 1.0), &v, &a, &smart(), NOW, 20).unwrap();
+        assert!(r.legs.iter().all(|l| l.ex != Hyperliquid), "{r:?}");
+        assert!(r.excluded.iter().any(|(e, why)| *e == Hyperliquid && why.contains("fill-or-kill")), "{r:?}");
+        // a trailing stop opening a position is refused by Bybit (it only protects one)
+        let r = plan(&req(Kind::Trailing { callback_pct: 1.0, activation: None }, 1.0), &v, &a, &smart(), NOW, 20);
+        assert!(r.is_err(), "{r:?}");
     }
 
     #[test]

@@ -39,7 +39,10 @@ pub struct Resting { pub id: u64, pub px: f64, pub qty: f64, pub initial: f64, p
 
 const EVENTS: usize = 2000;
 const SCALE: f64 = 1e8;
-fn key(px: f64) -> i64 { (px * 1e6).round() as i64 }
+/// Price key: the f64 bits. Positive floats order like their bit patterns, so BTreeMap keys stay
+/// in price order, and two prices that differ at all (even below 1e-8) never share a level.
+fn key(px: f64) -> i64 { if px == 0.0 { 0 } else { px.to_bits() as i64 } } // -0.0 folds onto 0.0
+fn px_of(k: i64) -> f64 { f64::from_bits(k as u64) }
 fn units(q: f64) -> i64 { (q * SCALE).round() as i64 }
 fn qty(u: i64) -> f64 { u as f64 / SCALE }
 
@@ -64,14 +67,14 @@ impl L3Book {
     fn side(&mut self, bid: bool) -> &mut BTreeMap<i64, VecDeque<Order>> { if bid { &mut self.bids } else { &mut self.asks } }
     fn log(&mut self, ts: i64, bid: bool, k: i64, q: f64, id: u64, kind: Kind, src: Src) {
         if !self.started { return; }
-        let px = self.px.get(&k).copied().unwrap_or(k as f64 / 1e6);
+        let px = self.px.get(&k).copied().unwrap_or_else(|| px_of(k));
         self.events.push_back(Life { ts, bid, px, qty: q, id, kind, src });
         if self.events.len() > EVENTS { self.events.pop_front(); }
     }
 
     /// Best `n` levels of a side, best first: (price, orders in queue order).
     pub fn levels(&self, bid: bool, n: usize) -> Vec<(f64, &VecDeque<Order>)> {
-        let px = |k: &i64| self.px.get(k).copied().unwrap_or(*k as f64 / 1e6);
+        let px = |k: &i64| self.px.get(k).copied().unwrap_or_else(|| px_of(*k));
         if bid { self.bids.iter().rev().take(n).map(|(k, v)| (px(k), v)).collect() } else { self.asks.iter().take(n).map(|(k, v)| (px(k), v)).collect() }
     }
 
@@ -146,8 +149,10 @@ impl L3Book {
 
     /// A trade against resting order `id` (maker id from the venue's trade stream).
     pub fn exact_fill(&mut self, id: u64, q: f64, ts: i64) {
-        *self.filled.entry(id).or_default() += q;
+        // only orders inside the snapshot window are tracked: fills for anything else would be
+        // kept forever (they can never be matched to a resting order or cleared by a snapshot)
         let Some((bid, k)) = self.index.get(&id).copied() else { return };
+        *self.filled.entry(id).or_default() += q;
         let Some(o) = self.side(bid).get_mut(&k).and_then(|v| v.iter_mut().find(|x| x.id == id)) else { return };
         o.qty = (o.qty - q).max(0.0);
         let done = o.qty <= 1e-12;
@@ -333,5 +338,23 @@ mod tests {
         assert_eq!((last.kind, last.qty), (Kind::Cancel, 2.0));
         b.infer_level(true, 100.0, 0.0, 0, 40);
         assert!(b.levels(true, 1).is_empty());
+    }
+
+    #[test]
+    fn price_keys_do_not_collide_below_a_micro_unit() {
+        assert_ne!(key(1e-9), key(2e-9));
+        assert_ne!(key(1e-12), key(0.0));
+        // still price-ordered, which the BTreeMap book relies on
+        assert!(key(0.0000001) < key(0.0000002));
+    }
+
+    #[test]
+    fn fills_for_orders_outside_the_window_are_not_kept() {
+        let mut b = L3Book::default();
+        b.exact_snapshot(&[Resting { id: 1, px: 100.0, qty: 1.0, initial: 1.0, seq: 1 }], &[], 0);
+        b.exact_fill(999, 0.5, 1);
+        assert!(b.filled.is_empty(), "an id that is not resting must not be tracked");
+        b.exact_fill(1, 0.5, 2);
+        assert_eq!(b.filled.get(&1), Some(&0.5));
     }
 }

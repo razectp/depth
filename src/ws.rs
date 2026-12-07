@@ -24,7 +24,9 @@ pub struct Spec {
     /// they are sent before the remaining `subs`
     pub on_login: Option<Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>>,
     /// subscriptions that change while connected: `.0` gives the ones in force at (re)connect,
-    /// sent after `subs`; messages on `.1` (unsubscribe / subscribe) go out mid-session
+    /// sent after `subs`; messages on `.1` (unsubscribe / subscribe) go out mid-session.
+    /// `.1` stays unbounded: it only carries grouping swaps (human-paced), and whatever queued
+    /// while disconnected is discarded on reconnect because `.0` already reflects it.
     pub dynamic: Option<(Arc<dyn Fn() -> Vec<String> + Send + Sync>, Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>)>,
 }
 
@@ -108,13 +110,18 @@ async fn session(spec: &Spec, handler: &mut (impl FnMut(Frame) -> bool + Send)) 
         None => None,
     };
     let (every, ping) = spec.ping.clone().unwrap_or((Duration::from_secs(3600), String::new()));
-    let mut tick = interval(every);
+    // the idle check rides the ping tick; without a ping, tick at the idle limit itself
+    // (tokio's interval panics on a zero period, so keep it positive)
+    let mut tick = interval(every.min(spec.idle / 2).max(Duration::from_millis(1)));
     tick.tick().await;
+    // only frames prove the peer alive: our own pings keep the socket warm but a half-open
+    // connection would never hit the idle limit if the timeout restarted on every tick
+    let mut last_frame = Instant::now();
     loop {
         tokio::select! {
-            m = timeout(spec.idle, ws.next()) => {
-                let Ok(m) = m else { bail!("no data for {}s", spec.idle.as_secs()) };
+            m = ws.next() => {
                 let Some(f) = m else { return Ok(()) };
+                last_frame = Instant::now();
                 let keep = match f.opcode() {
                     OpCode::Text => handler(Frame::Text(f.as_str())),
                     OpCode::Binary => handler(Frame::Binary(f.payload())),
@@ -123,7 +130,10 @@ async fn session(spec: &Spec, handler: &mut (impl FnMut(Frame) -> bool + Send)) 
                 };
                 if !keep { return Ok(()) }
             }
-            _ = tick.tick(), if !ping.is_empty() => ws.send(WsFrame::text(ping.clone())).await?,
+            _ = tick.tick() => {
+                if last_frame.elapsed() > spec.idle { bail!("no data for {}s", spec.idle.as_secs()) }
+                if !ping.is_empty() { ws.send(WsFrame::text(ping.clone())).await?; }
+            }
             Some(m) = async { match out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => ws.send(WsFrame::text(m)).await?,
         }
     }
@@ -162,6 +172,17 @@ fn remote_dns(url: &str) -> String {
     url.strip_prefix("socks5://").map_or_else(|| url.to_string(), |r| format!("socks5h://{r}"))
 }
 
+/// `scheme://user:pass@host` -> `scheme://host`: proxy credentials never reach the logs.
+fn redact(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
 fn ws_proxy() -> Option<String> { NET.lock().unwrap().ws.clone() }
 
 /// CLI tools: ALL_PROXY when set (an explicit choice beats the OS settings), else the system proxy.
@@ -169,7 +190,7 @@ pub fn cli_proxy() {
     match ["ALL_PROXY", "all_proxy"].iter().find_map(|k| std::env::var(k).ok()) {
         Some(u) => {
             // set_proxy falls back to no proxy on a URL check_proxy rejects: say so instead of going direct silently
-            if check_proxy(&u).is_err() { eprintln!("[net] ALL_PROXY={u} ignored, connecting direct: use socks5://host:port"); }
+            if check_proxy(&u).is_err() { eprintln!("[net] ALL_PROXY={} ignored, connecting direct: use socks5://host:port", redact(&u)); }
             set_proxy(ProxyMode::Custom, &u);
         }
         None => { set_proxy(ProxyMode::System, ""); }
@@ -191,16 +212,19 @@ fn system_socks() -> Option<String> {
 }
 
 pub fn http() -> reqwest::Client {
-    let mut n = NET.lock().unwrap();
-    if let Some(c) = &n.http { return c.clone(); }
-    let c = client(n.mode, n.ws.as_deref());
-    n.http = Some(c.clone());
-    c
+    loop {
+        if let Some(c) = NET.lock().unwrap().http.clone() { return c; }
+        // built outside the lock: a failing build must not poison NET for every later request
+        let (mode, ws) = { let n = NET.lock().unwrap(); (n.mode, n.ws.clone()) };
+        let c = client(mode, ws.as_deref());
+        let mut n = NET.lock().unwrap();
+        // the proxy may have changed while the client was built: retry with the newest setting
+        if n.mode == mode && n.ws == ws { return n.http.get_or_insert(c).clone(); }
+    }
 }
 
 /// The REST client for a proxy mode and the SOCKS URL `set_proxy` resolved (Custom always has one).
-/// A URL reqwest rejects connects direct with a warning: this runs under the NET lock, and a panic
-/// there would poison it for every later request.
+/// A URL reqwest rejects connects direct with a warning: this must not panic (see `http`).
 fn client(mode: ProxyMode, socks: Option<&str>) -> reqwest::Client {
     let b = reqwest::Client::builder().timeout(Duration::from_secs(10))
         // proxies drop idle connections silently; reusing one stalls a request until timeout
@@ -211,10 +235,20 @@ fn client(mode: ProxyMode, socks: Option<&str>) -> reqwest::Client {
         (_, None) => b,
         (_, Some(u)) => match reqwest::Proxy::all(u) {
             Ok(p) => b.proxy(p),
-            Err(e) => { eprintln!("[net] proxy {u} rejected, connecting direct: {e}"); b.no_proxy() }
+            Err(e) => { eprintln!("[net] proxy {} rejected, connecting direct: {e}", redact(u)); b.no_proxy() }
         },
     };
-    b.build().unwrap()
+    match b.build() {
+        Ok(c) => c,
+        Err(e) => {
+            // broken TLS/resolver setup: report it and retry without the proxy rather than panic
+            eprintln!("[net] HTTP client: {e:#}");
+            reqwest::Client::builder().no_proxy().build().unwrap_or_else(|e| {
+                eprintln!("[net] HTTP client without proxy: {e:#}");
+                reqwest::Client::new()
+            })
+        }
+    }
 }
 
 /// Rate-limit pauses per host (epoch ms). While a host is paused no request leaves for it:
@@ -265,6 +299,14 @@ pub fn note_limit(url: &str, status: u16, retry_after: Option<u64>, body: &str) 
     true
 }
 
+/// First `max` bytes of `s`, never splitting a UTF-8 character.
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max { return s; }
+    let mut i = max;
+    while !s.is_char_boundary(i) { i -= 1; }
+    &s[..i]
+}
+
 /// Sends `req` and parses JSON. A 429 with a short Retry-After (startup history bursts) is
 /// retried up to 3 times; the host stays paused meanwhile so other callers back off too.
 /// A 418 (ban) is never retried.
@@ -279,7 +321,7 @@ async fn send_json(url: &str, what: &str, req: impl Fn() -> reqwest::RequestBuil
             let wait = retry_after.unwrap_or(1 << attempt);
             if st.as_u16() == 429 && attempt < 3 && wait <= 10 { sleep(Duration::from_secs(wait)).await; continue; }
         }
-        if !st.is_success() { bail!("{what} -> {st}: {}", &body[..body.len().min(200)]) }
+        if !st.is_success() { bail!("{what} -> {st}: {}", clip(&body, 200)) }
         return Ok(serde_json::from_str(&body)?);
     }
     bail!("{what}: still rate limited after retries")
@@ -311,7 +353,9 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = Result<()>> {
 
 /// ws::run that drops the session and reconnects when the handler returns false (sequence gap).
 pub async fn run_resync<H: FnMut(Frame) -> bool + Send>(spec: impl Fn() -> Spec, mk: impl Fn() -> H) {
+    let mut backoff = 1u64;
     loop {
+        let started = Instant::now();
         let gap = Arc::new(tokio::sync::Notify::new());
         let (g, mut h) = (gap.clone(), mk());
         let s = spec();
@@ -320,6 +364,11 @@ pub async fn run_resync<H: FnMut(Frame) -> bool + Send>(spec: impl Fn() -> Spec,
             _ = run(s, move |f| if !h(f) { g.notify_one() }) => {}
             _ = gap.notified() => eprintln!("[{name}] sequence gap, resubscribing"),
         }
+        // a gap right after subscribing usually means the venue keeps dropping us: back off,
+        // but a session that lived long enough starts over at the shortest delay
+        if started.elapsed() > Duration::from_secs(60) { backoff = 1; }
+        sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(30);
     }
 }
 
@@ -329,10 +378,25 @@ mod tests {
 
     #[test]
     fn a_proxy_url_reqwest_rejects_connects_direct() {
-        // client() runs under the NET lock: a panic there would poison it for every later request
+        // a rejected proxy URL must fall back to a direct client instead of panicking
         assert!(reqwest::Proxy::all("not a url").is_err());
         client(ProxyMode::System, Some("not a url"));
         client(ProxyMode::Custom, Some("not a url"));
         client(ProxyMode::System, None);
+    }
+
+    #[test]
+    fn error_bodies_are_clipped_on_a_char_boundary() {
+        assert_eq!(clip("short", 200), "short");
+        let s = "€".repeat(100); // 3 bytes each: byte 200 falls inside a character
+        assert_eq!(clip(&s, 200), "€".repeat(66).as_str());
+        assert_eq!(clip("abc", 0), "");
+    }
+
+    #[test]
+    fn proxy_credentials_never_reach_the_log() {
+        assert_eq!(redact("socks5://user:secret@127.0.0.1:1080"), "socks5://127.0.0.1:1080");
+        assert_eq!(redact("socks5h://127.0.0.1:1080"), "socks5h://127.0.0.1:1080");
+        assert_eq!(redact("not a url"), "not a url");
     }
 }

@@ -90,6 +90,45 @@ impl Event {
             Event::Counts { .. } => "counts", Event::Orders { .. } => "orders", Event::OrderFill { .. } => "orderfill",
         }
     }
+
+    /// Boundary check for connector data: no non-finite number enters the channel. A required
+    /// field that is not finite discards the event; an optional one becomes None; book levels
+    /// keep only their finite entries (one bad level must not lose the whole snapshot).
+    fn sanitized(self) -> Option<Event> {
+        let fin = |x: f64| x.is_finite().then_some(x);
+        let clean = |mut lv: Vec<(f64, f64)>| {
+            if !lv.iter().all(|(p, q)| p.is_finite() && q.is_finite()) { lv.retain(|(p, q)| p.is_finite() && q.is_finite()); }
+            lv
+        };
+        Some(match self {
+            Event::Trade { px, qty, side } => Event::Trade { px: fin(px)?, qty: fin(qty)?, side },
+            Event::Book { snapshot, bids, asks } => Event::Book { snapshot, bids: clean(bids), asks: clean(asks) },
+            Event::Bbo { bid, bid_qty, ask, ask_qty } => Event::Bbo { bid: fin(bid)?, bid_qty: fin(bid_qty)?, ask: fin(ask)?, ask_qty: fin(ask_qty)? },
+            Event::Mark { mark, index, funding, next_funding_ms } => Event::Mark { mark: fin(mark)?, index: index.and_then(fin), funding: funding.and_then(fin), next_funding_ms },
+            Event::Forward { px } => Event::Forward { px: fin(px)? },
+            Event::OpenInterest { oi, oi_usd } => Event::OpenInterest { oi: fin(oi)?, oi_usd: oi_usd.and_then(fin) },
+            Event::Liquidation { px, qty, side } => Event::Liquidation { px: fin(px)?, qty: fin(qty)?, side },
+            Event::LongShort { kind, ratio, long_pct } => Event::LongShort { kind, ratio: fin(ratio)?, long_pct: long_pct.and_then(fin) },
+            Event::Greeks { mark_iv, bid_iv, ask_iv, delta, gamma, vega, theta } => Event::Greeks {
+                mark_iv: fin(mark_iv)?, bid_iv: bid_iv.and_then(fin), ask_iv: ask_iv.and_then(fin),
+                delta: fin(delta)?, gamma: fin(gamma)?, vega: fin(vega)?, theta: fin(theta)? },
+            Event::OptionInfo { underlying, expiry_ms, strike, call } => Event::OptionInfo { underlying, expiry_ms, strike: fin(strike)?, call },
+            Event::BorrowRate { asset, apr } => Event::BorrowRate { asset, apr: fin(apr)? },
+            Event::Counts { snapshot, mut bids, mut asks } => {
+                for lv in [&mut bids, &mut asks] { lv.retain(|(p, q, _)| p.is_finite() && q.is_finite()); }
+                Event::Counts { snapshot, bids, asks }
+            }
+            Event::Orders { mut bids, mut asks } => {
+                // a valid order is kept even with a malformed `initial` (its own size stands in)
+                for lv in [&mut bids, &mut asks] {
+                    lv.retain(|o| o.px.is_finite() && o.qty.is_finite());
+                    for o in lv { if !o.initial.is_finite() { o.initial = o.qty; } }
+                }
+                Event::Orders { bids, asks }
+            }
+            Event::OrderFill { id, qty } => Event::OrderFill { id, qty: fin(qty)? },
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +174,11 @@ pub struct History {
 #[derive(Clone, Debug)]
 pub struct Sub { pub market: Market, pub base: String, pub quote: String }
 
+/// The one channel every connector feeds. Bounding it was evaluated and DEFERRED: the consumer
+/// is a tight drain loop, and a bounded channel would either block the socket tasks (backpressure
+/// into the venue connections, stalled heartbeats) or silently drop market data. The buffers that
+/// could grow without bound are capped at their source instead (depth diffs, ws frames,
+/// `Agg::pending`).
 pub type Tx = tokio::sync::mpsc::UnboundedSender<Msg>;
 
 pub fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 }
@@ -144,9 +188,13 @@ pub fn num(v: &serde_json::Value) -> f64 {
     match v { serde_json::Value::String(s) => s.parse().unwrap_or(f64::NAN), v => v.as_f64().unwrap_or(f64::NAN) }
 }
 pub fn opt_num(v: &serde_json::Value) -> Option<f64> { let x = num(v); x.is_finite().then_some(x) }
-/// parses [[px, qty, ...], ...]; object-shaped levels are handled by the caller
+/// parses [[px, qty, ...], ...]; object-shaped levels are handled by the caller.
+/// Malformed rows (`num` gives NaN) are dropped instead of entering the book.
 pub fn levels(v: &serde_json::Value) -> Vec<(f64, f64)> {
-    v.as_array().map(|a| a.iter().map(|l| (num(&l[0]), num(&l[1]))).collect()).unwrap_or_default()
+    v.as_array().map(|a| a.iter().filter_map(|l| {
+        let (p, q) = (num(&l[0]), num(&l[1]));
+        (p.is_finite() && q.is_finite()).then_some((p, q))
+    }).collect()).unwrap_or_default()
 }
 
 /// builds and sends `Msg`; each connector owns one
@@ -154,6 +202,7 @@ pub fn levels(v: &serde_json::Value) -> Vec<(f64, f64)> {
 pub struct Emit { pub ex: Exchange, pub market: Market, pub tx: Tx }
 impl Emit {
     pub fn send(&self, symbol: &str, ts: i64, ev: Event) {
+        let Some(ev) = ev.sanitized() else { return };
         let recv = now_ms();
         let _ = self.tx.send(Msg { ex: self.ex, market: self.market, symbol: symbol.into(), ts: if ts > 0 { ts } else { recv }, recv, ev });
     }
@@ -169,20 +218,23 @@ impl<const BID: bool> BookSide<BID> {
     /// the sort key: ascending toward the best price
     fn key(p: f64) -> f64 { if BID { p } else { -p } }
     fn find(&self, p: f64) -> Result<usize, usize> { self.0.binary_search_by(|l| Self::key(l.0).total_cmp(&Self::key(p))) }
-    /// qty > 0 sets the level, else removes it; the qty it had (0 when absent)
+    /// qty > 0 sets the level, else removes it; the qty it had (0 when absent).
+    /// Non-finite (or non-positive) prices and non-finite quantities are ignored: `total_cmp`
+    /// would otherwise sort NaN as the best price.
     fn set(&mut self, p: f64, q: f64) -> f64 {
+        if !(p.is_finite() && p > 0.0 && q.is_finite()) { return 0.0; }
         match self.find(p) {
             Ok(i) => { let was = self.0[i].1; if q > 0.0 { self.0[i].1 = q } else { self.0.remove(i); } was }
             Err(i) => { if q > 0.0 { self.0.insert(i, (p, q)) } 0.0 }
         }
     }
-    fn get(&self, p: f64) -> f64 { self.find(p).map_or(0.0, |i| self.0[i].1) }
+    fn get(&self, p: f64) -> f64 { p.is_finite().then(|| self.find(p).map_or(0.0, |i| self.0[i].1)).unwrap_or(0.0) }
     fn best(&self) -> Option<(f64, f64)> { self.0.last().copied() }
     /// a snapshot: these levels (qty > 0) and no others; best first (what venues send) is copied in one pass
     fn replace(&mut self, lv: &[(f64, f64)]) {
         self.0.clear();
         if lv.windows(2).all(|w| Self::key(w[0].0).total_cmp(&Self::key(w[1].0)).is_gt()) {
-            self.0.extend(lv.iter().rev().filter(|l| l.1 > 0.0));
+            self.0.extend(lv.iter().rev().filter(|l| l.0.is_finite() && l.0 > 0.0 && l.1.is_finite() && l.1 > 0.0));
         } else {
             for &(p, q) in lv { self.set(p, q); }
         }
@@ -429,5 +481,82 @@ mod tests {
         assert_eq!(b.bids.set(100.0, 0.0), 1.0);
         assert_eq!(b.best_bid(), Some((98.0, 7.0)));
         assert_eq!(b.depth(), (2, 2));
+    }
+
+    #[test]
+    fn book_drops_non_finite_levels() {
+        let mut b = Book::default();
+        b.apply(true, &[(f64::NAN, 1.0), (100.0, f64::NAN), (99.0, 2.0)], &[(f64::INFINITY, 1.0), (101.0, 1.0)]);
+        assert_eq!(b.depth(), (1, 1));
+        assert_eq!((b.best_bid(), b.best_ask()), (Some((99.0, 2.0)), Some((101.0, 1.0))));
+        // a NaN delta cannot insert, delete or change a level
+        b.apply(false, &[(99.0, f64::NAN), (f64::NAN, 5.0)], &[(101.0, f64::NAN)]);
+        assert_eq!((b.best_bid(), b.best_ask(), b.qty_at(true, 99.0)), (Some((99.0, 2.0)), Some((101.0, 1.0)), 2.0));
+        // ... nor can a NaN level in a snapshot
+        b.apply(true, &[(f64::NAN, 1.0), (98.0, 3.0)], &[(f64::NAN, 1.0), (102.0, 4.0)]);
+        assert_eq!(b.bids().collect::<Vec<_>>(), [(98.0, 3.0)]);
+        assert_eq!(b.asks().collect::<Vec<_>>(), [(102.0, 4.0)]);
+    }
+
+    #[test]
+    fn levels_drop_malformed_rows() {
+        let v = serde_json::json!([["100.5", "2"], [null, 1], ["101", "bad"], [102.0, 3.0]]);
+        assert_eq!(levels(&v), vec![(100.5, 2.0), (102.0, 3.0)]);
+        assert!(levels(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn emit_rejects_non_finite_events() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Binance, market: Market::Spot, tx };
+        e.send("X", 1, Event::Trade { px: f64::NAN, qty: 1.0, side: Side::Buy });
+        e.send("X", 1, Event::Bbo { bid: f64::NAN, bid_qty: 1.0, ask: 101.0, ask_qty: 1.0 });
+        e.send("X", 1, Event::Book { snapshot: true, bids: vec![(f64::NAN, 1.0), (99.0, 2.0)], asks: vec![(101.0, 1.0)] });
+        e.send("X", 1, Event::Mark { mark: 100.0, index: Some(f64::NAN), funding: Some(f64::NAN), next_funding_ms: None });
+        e.send("X", 1, Event::Trade { px: 100.0, qty: 1.0, side: Side::Buy });
+        match rx.try_recv().unwrap().ev {
+            Event::Book { bids, .. } => assert_eq!(bids, vec![(99.0, 2.0)]),
+            _ => panic!("expected book"),
+        }
+        match rx.try_recv().unwrap().ev {
+            Event::Mark { mark, index, funding, next_funding_ms } => assert_eq!((mark, index, funding, next_funding_ms), (100.0, None, None, None)),
+            _ => panic!("expected mark"),
+        }
+        assert!(matches!(rx.try_recv().unwrap().ev, Event::Trade { px, .. } if px == 100.0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn orders_and_counts_keep_the_valid_levels() {
+        let order = |id: u64, px: f64, qty: f64, initial: f64| crate::l3::Resting { id, px, qty, initial, seq: 0 };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Lighter, market: Market::Perp, tx };
+        e.send("X", 1, Event::Orders {
+            bids: vec![order(1, f64::NAN, 2.0, 2.0), order(2, 100.0, 3.0, f64::NAN)],
+            asks: vec![order(3, 101.0, f64::INFINITY, 1.0), order(4, 102.0, 1.0, 1.0)],
+        });
+        e.send("X", 1, Event::Counts {
+            snapshot: true,
+            bids: vec![(f64::NAN, 1.0, 1), (99.0, 2.0, 3)],
+            asks: vec![(101.0, f64::NAN, 2), (102.0, 1.0, 1)],
+        });
+        match rx.try_recv().unwrap().ev {
+            Event::Orders { bids, asks } => {
+                // the malformed sibling is dropped, the valid one stays (and a NaN initial falls back to qty)
+                assert_eq!(bids.len(), 1);
+                assert_eq!((bids[0].id, bids[0].px, bids[0].qty, bids[0].initial), (2, 100.0, 3.0, 3.0));
+                assert_eq!(asks.len(), 1);
+                assert_eq!((asks[0].id, asks[0].px), (4, 102.0));
+            }
+            _ => panic!("expected orders"),
+        }
+        match rx.try_recv().unwrap().ev {
+            Event::Counts { bids, asks, .. } => {
+                assert_eq!(bids, vec![(99.0, 2.0, 3)]);
+                assert_eq!(asks, vec![(102.0, 1.0, 1)]);
+            }
+            _ => panic!("expected counts"),
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

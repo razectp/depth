@@ -8,7 +8,7 @@ use theme::{ex_color, icon};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use charting::Z;
 use depth::agg::{Agg, Bar};
-use depth::{Exchange, Market};
+use depth::{Exchange, Market, Side};
 
 mod chrome;
 mod draw;
@@ -80,21 +80,77 @@ impl Default for Ind { fn default() -> Self { Ind { rsi: 14, macd: [12, 26, 9], 
 /// A price line from the account: entry of a position or a resting order.
 /// Drawn dashed with a tag at the left edge ("tag | sub") and the price on the axis.
 /// Banner on top of the chart for 8 s with a coloured dot.
-impl Chart { pub fn toast(&mut self, msg: String, dot: Color32) { self.toast = Some((msg, std::time::Instant::now() + std::time::Duration::from_secs(8), dot)); } }
+impl Chart {
+    pub fn toast(&mut self, msg: String, dot: Color32) { self.toast = Some((msg, std::time::Instant::now() + std::time::Duration::from_secs(8), dot)); }
+
+    /// Stop-limit or market for a drag released from an open position. This is what the popup buttons call.
+    /// The decision refuses a stop-limit with no size, and then nothing is sent.
+    pub fn choose_protect(&mut self, stop_limit: bool, pct: f64) {
+        let Some(p) = self.pending_protect.take() else { return };
+        let how = if stop_limit { depth::trade::tpsl::CloseHow::StopLimit } else { depth::trade::tpsl::CloseHow::Market };
+        let levels: Vec<depth::trade::tpsl::CoverLevel> = p.levels.iter().map(|(id, qty)| depth::trade::tpsl::CoverLevel { id: id.clone(), qty: *qty }).collect();
+        let Some(max) = depth::trade::tpsl::uncovered_qty(p.pos_qty, &levels, p.replace.as_deref()) else { return };
+        let others = levels.iter().any(|lv| p.replace.as_deref() != Some(lv.id.as_str()));
+        let Some(qty) = depth::trade::tpsl::chosen_qty(p.pos_qty, max, others, pct, how) else { return };
+        if depth::trade::tpsl::validate(p.pos, p.mark, p.take_profit, p.price).is_err() { return; }
+        self.actions.push(ChartAct::Protect {
+            ex: p.ex, symbol: p.symbol, pos: p.pos, take_profit: p.take_profit, price: p.price,
+            stop_limit, qty, id: p.replace,
+        });
+    }
+
+    pub fn dismiss_protect(&mut self) { self.pending_protect = None; }
+}
 
 #[derive(Clone)]
 pub struct ChartLine { pub price: f64, pub ex: Option<Exchange>, pub tag: String, pub sub: String, pub col: Color32, pub act: Option<LineAct> }
 
-/// What dragging an account line changes: a resting limit order, a TP / SL trigger (venue, id), or a
-/// field of the order being typed in the panel.
+/// An open Bybit or Binance position the chart can protect by dragging. `locked` is set when the
+/// line itself is an existing TP (`true`) or SL (`false`); the entry line leaves it empty so the
+/// drag may become either side. `id` is that existing level, so the release can replace it.
 #[derive(Clone, PartialEq, Debug)]
-pub enum LineAct { Order(Exchange, String), TpSl(Exchange, String), Preview(&'static str) }
+pub struct ProtectSrc {
+    pub ex: Exchange, pub symbol: String, pub pos: Side, pub mark: f64, pub pos_qty: f64,
+    /// every open take-profit and every open stop on this position, `(id, size)`; size None is the whole position
+    pub tp: Vec<(String, Option<f64>)>, pub sl: Vec<(String, Option<f64>)>,
+    pub locked: Option<bool>, pub id: Option<String>, pub own_qty: Option<f64>,
+}
+
+/// What dragging an account line changes: a resting limit order, a TP / SL trigger (venue, id), a
+/// field of the order being typed in the panel, or a new / moved TP/SL of an open position.
+#[derive(Clone, PartialEq, Debug)]
+pub enum LineAct { Order(Exchange, String), TpSl(Exchange, String), Preview(&'static str), Protect(ProtectSrc) }
 
 /// Requests from the chart to the app: move an order / trigger, put a price into the order panel,
-/// a position tool's whole order (entry, stop, target and the size risking its share of equity), or the
-/// native interval whose history page before the oldest loaded bar is wanted (the view reached it).
+/// a position tool's whole order (entry, stop, target and the size risking its share of equity), a
+/// TP/SL chosen after dragging an open position, or the native interval whose history page before
+/// the oldest loaded bar is wanted (the view reached it).
 #[derive(Clone, Debug)]
-pub enum ChartAct { Move(LineAct, f64), Cancel(LineAct), Fill(f64), Position { entry: f64, stop: f64, target: f64, qty: Option<f64> }, Older(i64) }
+pub enum ChartAct { Move(LineAct, f64), Cancel(LineAct), Fill(f64), Position { entry: f64, stop: f64, target: f64, qty: Option<f64> },
+    Protect { ex: Exchange, symbol: String, pos: Side, take_profit: bool, price: f64, stop_limit: bool, qty: Option<f64>, id: Option<String> }, Older(i64) }
+
+/// A drag released from an open position, waiting for stop-limit or market. Nothing is sent until one is picked.
+#[derive(Clone, Debug)]
+pub struct PendingProtect {
+    pub ex: Exchange, pub symbol: String, pub pos: Side, pub mark: f64, pub price: f64, pub pos_qty: f64,
+    pub take_profit: bool, pub levels: Vec<(String, Option<f64>)>, pub replace: Option<String>, pub at: Pos2,
+    pub share: Option<f64>, pub how: Option<bool>,
+}
+
+/// The release of a protect drag. `None` when the price is on the mark or on the wrong side of it:
+/// nothing is offered and nothing is sent. The entry price is not an input that this changes.
+pub fn protect_pending(src: &ProtectSrc, price: f64, at: Pos2) -> Option<PendingProtect> {
+    if !(price.is_finite() && price > 0.0 && src.mark.is_finite() && src.mark > 0.0) || price == src.mark { return None; }
+    let take_profit = price > src.mark;
+    let take_profit = if src.pos == Side::Buy { take_profit } else { !take_profit };
+    if src.locked.is_some_and(|side| side != take_profit) { return None; }
+    if depth::trade::tpsl::validate(src.pos, src.mark, take_profit, price).is_err() { return None; }
+    let levels = if take_profit { src.tp.clone() } else { src.sl.clone() };
+    let replace = if src.locked.is_some() { src.id.clone() } else { None };
+    let covered: Vec<depth::trade::tpsl::CoverLevel> = levels.iter().map(|(id, qty)| depth::trade::tpsl::CoverLevel { id: id.clone(), qty: *qty }).collect();
+    if depth::trade::tpsl::uncovered_qty(src.pos_qty, &covered, replace.as_deref()).is_none() { return None; }
+    Some(PendingProtect { ex: src.ex, symbol: src.symbol.clone(), pos: src.pos, mark: src.mark, price, pos_qty: src.pos_qty, take_profit, levels, replace, at, share: None, how: None })
+}
 
 /// One moving average line: period, color (0xRRGGBB), exponential instead of simple, shown.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -227,6 +283,8 @@ pub struct Chart {
     #[serde(skip)] line_drag: Option<usize>,
     /// a move (Some(new price)) or cancel (None) of an account line waiting for confirmation
     #[serde(skip)] pending_move: Option<(LineAct, String, f64, Option<f64>, Pos2)>,
+    /// a released TP/SL drag waiting for stop-limit or market, shown even when confirmations are off
+    #[serde(skip)] pending_protect: Option<PendingProtect>,
     /// requests for the app, drained each frame
     #[serde(skip)] pub actions: Vec<ChartAct>,
     /// set by the app: confirm before moving orders; keys present (order tools shown); account equity
@@ -254,7 +312,7 @@ impl Default for Chart {
     fn default() -> Self {
         Chart {
             tf: 1, src: None, heat: true, liqmap: false, liq: LiqCache::default(), view: charting::Chart::default(), reset_req: false, auto_req: false, bar_w: 7.0, cache: HeatCache::default(), walls_at: Default::default(),
-            drawings: Default::default(), tool: None, pending: vec![], hot: None, drag: None, committed: None, undo: vec![], redo: vec![], menu: None, replay: None, alert_px: Default::default(), fired: vec![], toast: None, multi: false, sym: String::new(), pick: false, pick_rect: Rect::NOTHING, line_hot: None, line_drag: None, pending_move: None, actions: vec![], confirm: true, trading: false, equity: None, amends: false, risk_pct: 1.0, layout: "1".into(), layout_req: None, scripts: vec![], script_out: vec![], ind: Ind::default(), hide: false, alert_sound: "depth:chime".into(), ma: false, mas: default_mas(), magnet: true, sr: true, walls: true, mark: true, breakouts: true, vwap: true, bb: false, fp: false, fp_style: 0, whales: false, fills_on: true, algos: true, whale_usd: 100_000.0, cone: false, poly: false, odds: vec![], mark_ex: None, style: 2, lines: vec![], wants_options: false, fills: vec![], base_unit: String::new(), scale: Scale::Linear,
+            drawings: Default::default(), tool: None, pending: vec![], hot: None, drag: None, committed: None, undo: vec![], redo: vec![], menu: None, replay: None, alert_px: Default::default(), fired: vec![], toast: None, multi: false, sym: String::new(), pick: false, pick_rect: Rect::NOTHING, line_hot: None, line_drag: None, pending_move: None, pending_protect: None, actions: vec![], confirm: true, trading: false, equity: None, amends: false, risk_pct: 1.0, layout: "1".into(), layout_req: None, scripts: vec![], script_out: vec![], ind: Ind::default(), hide: false, alert_sound: "depth:chime".into(), ma: false, mas: default_mas(), magnet: true, sr: true, walls: true, mark: true, breakouts: true, vwap: true, bb: false, fp: false, fp_style: 0, whales: false, fills_on: true, algos: true, whale_usd: 100_000.0, cone: false, poly: false, odds: vec![], mark_ex: None, style: 2, lines: vec![], wants_options: false, fills: vec![], base_unit: String::new(), scale: Scale::Linear,
             panes: vec![(Pane::Vol, true), (Pane::Cvd, true), (Pane::Oi, true), (Pane::Funding, false), (Pane::Basis, false), (Pane::Ls, false), (Pane::Premium, false), (Pane::Ofi, false), (Pane::BookFlow, false), (Pane::Rsi, false), (Pane::Macd, false), (Pane::Delta, false), (Pane::Iv, false), (Pane::Skew, false)],
         }
     }
@@ -469,15 +527,18 @@ impl Chart {
         let Some((raw, bars, loading_tf, now, next_t, live)) = self.load_bars(ui, a, smarket) else { return };
 
         let mut panes: Vec<Pane> = self.panes.iter().filter(|(p, on)| *on && (!p.perp_only() || smarket == Market::Perp)).map(|(p, _)| *p).collect();
-        // custom indicators under the built-in panes; a deleted file just drops out
-        let key = format!("{}|{}|{:?}|{:?}", self.base_unit, self.tf, self.src, smarket);
-        self.script_out = self.scripts.iter().filter_map(|s| crate::script::run(s, &key, &bars)).collect();
-        panes.extend((0..self.script_out.len()).map(|i| Pane::Script(i as u16)));
         // legend rows sit above the plot: OHLC, MAs, then the overlays' key values when any is on
         let overlays = self.sr || self.vwap || self.cone || self.poly || self.bb || ((self.mark || self.liqmap) && smarket == Market::Perp);
         let inset = if overlays && self.ma && self.mas.iter().any(|m| m.on) { 70.0 } else if overlays { 52.0 } else { 48.0 };
         // the price plot keeps at least 120 points: panes that do not fit stay off (a small layout cell)
-        panes.truncate(((ui.available_height() - TIME_H - inset - 120.0) / SUB_H).max(0.0) as usize);
+        let room = ((ui.available_height() - TIME_H - inset - 120.0) / SUB_H).max(0.0) as usize;
+        // custom indicators under the built-in panes: only those whose pane fits run (each costs
+        // script time); a deleted file just drops out
+        let key = format!("{}|{}|{:?}|{:?}", self.base_unit, self.tf, self.src, smarket);
+        let run = room.saturating_sub(panes.len());
+        self.script_out = self.scripts.iter().filter_map(|s| crate::script::run(s, &key, &bars)).take(run).collect();
+        panes.extend((0..self.script_out.len()).map(|i| Pane::Script(i as u16)));
+        panes.truncate(room);
         // the footprint paints its own bars (`candles`)
         let fp_on = self.fp && a.fp.get(&(self.src, smarket)).is_some_and(|f| f.bin > 0.0);
 
@@ -721,6 +782,94 @@ mod tests {
         assert_eq!(ch.view.view.right, 0.0, "the chart did not pan");
         let moved: Vec<f64> = ch.actions.iter().filter_map(|x| match x { ChartAct::Move(LineAct::Preview("px"), p) => Some(*p), _ => None }).collect();
         assert!(moved.len() == 1 && moved[0] < price, "{:?}", ch.actions);
+    }
+
+    fn long_entry() -> ChartLine {
+        let src = ProtectSrc { ex: Exchange::Binance, symbol: "BTCUSDT".into(), pos: Side::Buy, mark: 80_000.0, pos_qty: 1.0, tp: vec![], sl: vec![], locked: None, id: None, own_qty: None };
+        ChartLine { price: 80_000.0, ex: Some(Exchange::Binance), tag: "Long".into(), sub: "1".into(), col: Color32::GREEN, act: Some(LineAct::Protect(src)) }
+    }
+
+    #[test]
+    fn open_position_drag_chooses_stop_limit_or_market() {
+        let (a, ctx) = (agg(), egui::Context::default());
+        theme::install(&ctx);
+        let entry = 80_000.0;
+        let mut ch = Chart { heat: false, confirm: false, lines: vec![long_entry()], ..Default::default() };
+        frames(&ctx, &mut ch, &a, vec![vec![]]);
+        let x = 600.0;
+        let y = (60..700).step_by(3).map(|y| y as f32).find(|y| { frames(&ctx, &mut ch, &a, vec![vec![mv(x, *y)]]); ch.line_hot.is_some() }).expect("entry line");
+        let edge = ch.view.view.right;
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y - 30.0)], vec![mv(x, y - 80.0)], vec![btn(x, y - 80.0, false)], vec![]]);
+        assert_eq!(ch.view.view.right, edge, "the chart did not pan");
+        assert_eq!(ch.lines[0].price, entry, "the entry price did not move");
+        assert!(ch.actions.is_empty(), "nothing is sent before a choice: {:?}", ch.actions);
+        let up = ch.pending_protect.as_ref().expect("the release is waiting for stop-limit or market");
+        assert!(up.take_profit && up.price > entry, "{up:?}");
+        let up_px = up.price;
+        ch.choose_protect(true, 100.0);
+        match ch.actions.as_slice() {
+            [ChartAct::Protect { price, stop_limit: true, take_profit: true, qty: Some(q), .. }] => { assert_eq!(*price, up_px); assert_eq!(*q, 1.0); }
+            other => panic!("stop-limit choice: {other:?}"),
+        }
+        ch.actions.clear();
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y + 30.0)], vec![mv(x, y + 80.0)], vec![btn(x, y + 80.0, false)], vec![]]);
+        assert_eq!(ch.view.view.right, edge);
+        assert_eq!(ch.lines[0].price, entry);
+        assert!(ch.actions.is_empty(), "{:?}", ch.actions);
+        let down = ch.pending_protect.as_ref().expect("a lower release waits too");
+        assert!(!down.take_profit && down.price < entry, "{down:?}");
+        let down_px = down.price;
+        ch.choose_protect(false, 100.0);
+        match ch.actions.as_slice() {
+            [ChartAct::Protect { price, stop_limit: false, take_profit: false, qty: None, .. }] => assert_eq!(*price, down_px),
+            other => panic!("market choice: {other:?}"),
+        }
+        // on the mark, or the wrong side of a take-profit, the release offers nothing
+        let src = match &ch.lines[0].act { Some(LineAct::Protect(s)) => s.clone(), _ => panic!("entry") };
+        assert!(protect_pending(&src, src.mark, pos2(x, y)).is_none());
+        let mut tp = src;
+        tp.locked = Some(true);
+        tp.mark = down_px.max(entry) + 1.0;
+        assert!(protect_pending(&tp, down_px, pos2(x, y)).is_none());
+        ch.lines[0].act = Some(LineAct::Protect(tp));
+        ch.pending_protect = None;
+        ch.actions.clear();
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y + 40.0)], vec![mv(x, y + 90.0)], vec![btn(x, y + 90.0, false)], vec![]]);
+        assert!(ch.pending_protect.is_none() && ch.actions.is_empty(), "wrong side sends nothing: {:?} {:?}", ch.pending_protect, ch.actions);
+    }
+
+    #[test]
+    fn open_position_drag_offers_uncovered_share() {
+        let (a, ctx) = (agg(), egui::Context::default());
+        theme::install(&ctx);
+        let entry = 80_000.0;
+        let mut src = match long_entry().act { Some(LineAct::Protect(s)) => s, _ => unreachable!() };
+        src.pos_qty = 1.0;
+        src.sl = vec![("a".into(), Some(0.3)), ("b".into(), Some(0.1)), ("c".into(), Some(0.1))];
+        let mut ch = Chart { heat: false, confirm: false, lines: vec![ChartLine { price: entry, act: Some(LineAct::Protect(src.clone())), ..long_entry() }], ..Default::default() };
+        frames(&ctx, &mut ch, &a, vec![vec![]]);
+        let x = 600.0;
+        let y = (60..700).step_by(3).map(|y| y as f32).find(|y| { frames(&ctx, &mut ch, &a, vec![vec![mv(x, *y)]]); ch.line_hot.is_some() }).expect("entry");
+        let edge = ch.view.view.right;
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y + 40.0)], vec![mv(x, y + 80.0)], vec![btn(x, y + 80.0, false)], vec![]]);
+        assert_eq!((ch.view.view.right, ch.lines[0].price), (edge, entry));
+        assert!(ch.actions.is_empty(), "no close type and no share yet: {:?}", ch.actions);
+        assert!(ch.pending_protect.is_some());
+        ch.dismiss_protect();
+        assert!(ch.actions.is_empty() && ch.pending_protect.is_none());
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y + 40.0)], vec![mv(x, y + 80.0)], vec![btn(x, y + 80.0, false)], vec![]]);
+        ch.choose_protect(false, 30.0);
+        match ch.actions.as_slice() {
+            [ChartAct::Protect { qty: Some(q), stop_limit: false, take_profit: false, .. }] => assert!((*q - 0.3).abs() < 1e-9 && *q <= 0.5, "{q}"),
+            other => panic!("partial share: {other:?}"),
+        }
+        // that side is already fully covered: the drag offers nothing
+        src.sl = vec![("w".into(), None)];
+        ch.lines[0].act = Some(LineAct::Protect(src));
+        ch.actions.clear();
+        ch.pending_protect = None;
+        frames(&ctx, &mut ch, &a, vec![vec![btn(x, y, true)], vec![mv(x, y + 40.0)], vec![mv(x, y + 80.0)], vec![btn(x, y + 80.0, false)], vec![]]);
+        assert!(ch.pending_protect.is_none() && ch.actions.is_empty(), "100% leaves nothing: {:?} {:?}", ch.pending_protect, ch.actions);
     }
 
     #[test]

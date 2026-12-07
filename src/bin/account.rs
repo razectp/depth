@@ -38,7 +38,7 @@ async fn main() {
                 Err(e) => { println!("FAIL {ex:?} rules: {e:#}"); bad = true; }
             }
         }
-        let Some(k) = trade::keychain(ex) else { println!("{ex:?}: no keys in Keychain. Add with:\n{}", trade::keychain_hint(ex)); continue };
+        let Some(k) = trade::keychain(ex) else { println!("{ex:?}: no keys in the OS secret store. Add with:\n{}", trade::keychain_hint(ex)); continue };
         match trade::balance(ex, &k).await {
             Ok(b) => {
                 println!("{ex:?} balance: equity {:.2} available {:.2}", b.equity, b.available);

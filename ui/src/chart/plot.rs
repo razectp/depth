@@ -270,7 +270,8 @@ impl Chart {
             let lw = if l.ex.is_some() { if l.tag.is_empty() { 14.0 } else { 18.0 } } else { 0.0 };
             let w1 = lw + g1.size().x + if l.tag.is_empty() { 8.0 } else { 14.0 };
             // resting orders and TP / SL get a cancel box at the right end
-            let xw = if matches!(l.act, Some(LineAct::Order(..) | LineAct::TpSl(..))) { 20.0 } else { 0.0 };
+            let cancel_id = match &l.act { Some(LineAct::TpSl(_, id)) => Some(id.clone()), Some(LineAct::Protect(s)) => s.id.clone(), _ => None };
+            let xw = if matches!(l.act, Some(LineAct::Order(..))) || cancel_id.is_some() { 20.0 } else { 0.0 };
             let both = place(Rect::from_min_size(pos2(x0, ly - 10.0), vec2(w1 + g2.size().x + 14.0 + xw, 20.0)), &mut taken);
             let r1 = Rect::from_min_size(both.min, vec2(w1, 20.0));
             let r2 = Rect::from_min_size(pos2(r1.right(), both.top()), vec2(g2.size().x + 14.0 + xw, 20.0));
@@ -282,8 +283,14 @@ impl Chart {
                 let (c, d) = (xr.center(), 3.5);
                 for (a, b) in [(vec2(-d, -d), vec2(d, d)), (vec2(-d, d), vec2(d, -d))] { painter.line_segment([c + a, c + b], Stroke::new(1.3, l.col)); }
                 if x_hot && resp.clicked() {
-                    let act = l.act.clone().unwrap();
-                    if self.confirm { self.pending_move = Some((act, format!("{} {}", l.tag, l.sub).trim().to_string(), l.price, None, xr.center())); } else { self.actions.push(ChartAct::Cancel(act)); }
+                    let act = match &l.act {
+                        Some(LineAct::Protect(s)) => s.id.clone().map(|id| LineAct::TpSl(s.ex, id)),
+                        Some(other) => Some(other.clone()),
+                        None => None,
+                    };
+                    if let Some(act) = act {
+                        if self.confirm { self.pending_move = Some((act, format!("{} {}", l.tag, l.sub).trim().to_string(), l.price, None, xr.center())); } else { self.actions.push(ChartAct::Cancel(act)); }
+                    }
                 }
             }
             painter.rect_filled(r1, egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, l.col);
@@ -311,8 +318,15 @@ impl Chart {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     if resp.drag_stopped() {
                         if (y(np) - y(l.price)).abs() > 2.0 {
-                            let act = l.act.clone().unwrap();
-                            if self.confirm && !matches!(act, LineAct::Preview(_)) { self.pending_move = Some((act, l.tag.clone(), l.price, Some(np), p)); } else { self.actions.push(ChartAct::Move(act, np)); }
+                            match &l.act {
+                                // the entry price stays; the release only offers stop-limit or market
+                                Some(LineAct::Protect(src)) => { let src = src.clone(); self.pending_protect = protect_pending(&src, np, p); }
+                                Some(act) => {
+                                    let act = act.clone();
+                                    if self.confirm && !matches!(act, LineAct::Preview(_)) { self.pending_move = Some((act, l.tag.clone(), l.price, Some(np), p)); } else { self.actions.push(ChartAct::Move(act, np)); }
+                                }
+                                None => {}
+                            }
                         }
                         self.line_drag = None;
                     }
@@ -342,6 +356,38 @@ impl Chart {
             });
             if done == Some(true) { self.actions.push(match to { Some(to) => ChartAct::Move(act, to), None => ChartAct::Cancel(act) }); }
             if !open || done.is_some() { self.pending_move = None; }
+        }
+        if let Some(mut p) = self.pending_protect.clone() {
+            ghost(p.price, if p.take_profit { up() } else { dn() });
+            let (mut open, mut dismiss) = (true, false);
+            egui::Popup::menu(&resp).id(ui.id().with("protect_choice")).at_position(p.at).open_bool(&mut open)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let side = if p.take_profit { l("Take profit") } else { l("Stop loss") };
+                ui.label(RichText::new(format!("{side}  {}", fmt_px(p.price))).font(mono_s(12.5)).color(fg_strong()));
+                let covered: Vec<depth::trade::tpsl::CoverLevel> = p.levels.iter().map(|(id, qty)| depth::trade::tpsl::CoverLevel { id: id.clone(), qty: *qty }).collect();
+                let max = depth::trade::tpsl::uncovered_qty(p.pos_qty, &covered, p.replace.as_deref()).unwrap_or(0.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (pct, _) in depth::trade::tpsl::share_choices(p.pos_qty, max) {
+                        let label = if (pct - pct.round()).abs() < 0.05 { format!("{:.0}%", pct.round()) } else { format!("{pct:.1}%") };
+                        let on = p.share.is_some_and(|s| (s - pct).abs() < 0.05);
+                        if kit::button(ui, &label, if on { kit::Look::Fill(accent()) } else { kit::Look::Secondary }, kit::H, None, true).clicked() { p.share = Some(pct); }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if kit::button(ui, l("Stop-limit"), kit::Look::Fill(accent()), kit::H, None, true).clicked() { p.how = Some(true); }
+                    if kit::button(ui, l("Market"), kit::Look::Fill(if p.take_profit { up() } else { dn() }), kit::H, None, true).clicked() { p.how = Some(false); }
+                });
+                if kit::button(ui, t("tr.cancel_action"), kit::Look::Secondary, kit::H, None, true).clicked() { dismiss = true; ui.close(); }
+            });
+            if dismiss || !open {
+                self.pending_protect = None;
+            } else if let (Some(stop_limit), Some(pct)) = (p.how, p.share) {
+                self.pending_protect = Some(p);
+                self.choose_protect(stop_limit, pct);
+            } else {
+                self.pending_protect = Some(p);
+            }
         }
     }
 

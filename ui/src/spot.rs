@@ -65,9 +65,11 @@ impl SpotPanel {
     /// `market` is Spot or Margin; `fill` is the last price clicked in the book or on the chart.
     pub fn show(&mut self, ui: &mut Ui, a: &Agg, eng: &Engine, base: &str, market: Market, fill: Option<(Exchange, f64)>, confirm: bool) {
         let margin = market == Market::Margin;
-        let symbol = trade::symbol(base);
+        let symbol = trade::quoted(base, &eng.quote);
         if self.last_fill != Some(fill) {
-            if let Some((e, p)) = fill.filter(|_| self.last_fill.is_some()) {
+            // a fill inherited from another mode is dropped when the mode switches (lib.rs), so
+            // anything seen here is a real book / chart click: apply it, the first one too
+            if let Some((e, p)) = fill {
                 if trade::spot::VENUES.contains(&e) { self.ex = e; }
                 self.px = fmt_px(p).replace(',', "");
                 self.px_edited = true;
@@ -201,7 +203,7 @@ impl SpotPanel {
     #[allow(clippy::too_many_arguments)]
     pub fn hotkey(&mut self, act: Act, usdt: f64, loan: u8, a: &Agg, eng: &Engine, base: &str, market: Market, confirm: bool, ctx: &egui::Context) {
         if self.confirm.is_some() { return; }
-        let symbol = trade::symbol(base);
+        let symbol = trade::quoted(base, &eng.quote);
         let margin = market == Market::Margin;
         if act == Act::CancelAll {
             let acc = eng.account.lock().unwrap();

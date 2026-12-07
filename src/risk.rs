@@ -24,8 +24,11 @@ pub struct Ctx {
     pub mark: Option<f64>,
     /// the venue's quote -> USDT
     pub fx: f64,
-    /// what the account holds in the symbol now, USDT, every venue and both sides
+    /// what the account holds in the symbol now, USDT, every venue and both sides (NaN: a mark is
+    /// missing, so the value is unknown rather than zero)
     pub held_usdt: f64,
+    /// resting orders in the symbol, USDT, both sides: they join the position when they fill
+    pub pending_usdt: f64,
     /// equity change since local midnight over the keyed venues, USDT (None until known)
     pub day_pnl: Option<f64>,
 }
@@ -34,25 +37,40 @@ pub struct Ctx {
 /// order that closes an opposite position first (one-way accounts), so only the rest is new exposure.
 pub fn check(req: &OrderReq, reduces: f64, c: &Ctx, l: &Limits) -> Result<(), String> {
     if req.close { return Ok(()); }
-    if let (true, Some(p)) = (l.daily_loss_usdt > 0.0, c.day_pnl) {
+    // a pure reduction opens nothing: it is never blocked (reducing risk must stay possible)
+    if l.daily_loss_usdt > 0.0 && reduces.max(0.0) < req.qty {
+        // unknown is not zero: without the day's PnL the stop cannot be checked, so no open order
+        let Some(p) = c.day_pnl.filter(|p| p.is_finite()) else { return Err("daily PnL unknown: the daily loss stop cannot be checked yet".into()) };
         if p <= -l.daily_loss_usdt { return Err(format!("daily loss stop: {p:.0} USDT today, the limit is -{:.0}; only closes are allowed until local midnight", l.daily_loss_usdt)); }
     }
     let mark = c.mark.filter(|m| *m > 0.0 && m.is_finite());
-    if let (true, Kind::Limit { price, .. }) = (l.band_bps > 0.0, req.kind) {
+    // the band covers every order that rests or activates at a price; a market order has none
+    let band_px = match req.kind {
+        Kind::Limit { price, .. } => Some(price),
+        Kind::Stop { trigger, limit, .. } => Some(limit.unwrap_or(trigger)),
+        Kind::Trailing { activation, .. } => activation,
+        _ => None,
+    };
+    if let (true, Some(price)) = (l.band_bps > 0.0, band_px) {
         let Some(m) = mark else { return Err("no venue price to check the price band against".into()) };
         let off = (price / m - 1.0).abs() * 1e4;
         if off > l.band_bps { return Err(format!("price {price} is {off:.0} bp from the venue's mark {m}, outside the {:.0} bp band", l.band_bps)); }
     }
     if l.max_order_usdt <= 0.0 && l.max_pos_usdt <= 0.0 { return Ok(()); }
     let px = match req.kind { Kind::Limit { price, .. } => Some(price), Kind::Stop { trigger, limit, .. } => Some(limit.unwrap_or(trigger)), _ => mark };
-    let Some(px) = px.filter(|p| *p > 0.0) else { return Err("no price to value the order against the limits".into()) };
+    let Some(px) = px.filter(|p| *p > 0.0 && p.is_finite()) else { return Err("no price to value the order against the limits".into()) };
+    // a missing or zero rate would value every order at nothing: refuse instead
+    if !(c.fx > 0.0 && c.fx.is_finite()) { return Err("no exchange rate to value the order against the limits".into()); }
     let reduces = reduces.clamp(0.0, req.qty);
     let usdt = |q: f64| q * px * c.fx;
     let open = usdt(req.qty - reduces);
     if l.max_order_usdt > 0.0 && open > l.max_order_usdt { return Err(format!("order {open:.0} USDT above the {:.0} USDT limit", l.max_order_usdt)); }
-    // what it closes first leaves the position, what it opens joins it
-    let after = c.held_usdt - usdt(reduces) + open;
-    if l.max_pos_usdt > 0.0 && open > 0.0 && after > l.max_pos_usdt { return Err(format!("position would be {after:.0} USDT, above the {:.0} USDT limit", l.max_pos_usdt)); }
+    // what it closes first leaves the position, what it opens joins it, resting orders join too
+    if l.max_pos_usdt > 0.0 {
+        if !c.held_usdt.is_finite() || !c.pending_usdt.is_finite() { return Err("position value unknown (a mark price is missing): the position limit cannot be checked".into()); }
+        let after = c.held_usdt.max(0.0) + c.pending_usdt.max(0.0) - usdt(reduces) + open;
+        if open > 0.0 && after > l.max_pos_usdt { return Err(format!("position would be {after:.0} USDT, above the {:.0} USDT limit", l.max_pos_usdt)); }
+    }
     Ok(())
 }
 
@@ -64,7 +82,7 @@ mod tests {
 
     fn req(kind: Kind, qty: f64, close: bool) -> OrderReq { OrderReq { symbol: "BTCUSDT".into(), pos: Side::Buy, close, kind, qty, client_id: None, attach: None } }
     fn lim(price: f64) -> Kind { Kind::Limit { price, tif: Tif::Gtc } }
-    const CTX: Ctx = Ctx { mark: Some(100.0), fx: 1.0, held_usdt: 0.0, day_pnl: Some(0.0) };
+    const CTX: Ctx = Ctx { mark: Some(100.0), fx: 1.0, held_usdt: 0.0, pending_usdt: 0.0, day_pnl: Some(0.0) };
 
     #[test]
     fn notional_cap_blocks_opens_only() {
@@ -90,6 +108,12 @@ mod tests {
         assert!(check(&req(Kind::Market, 1.0, false), 0.0, &CTX, &l).is_ok());
         // no venue price: refused rather than unchecked
         assert!(check(&req(lim(100.0), 1.0, false), 0.0, &Ctx { mark: None, ..CTX }, &l).is_err());
+        // a stop is checked at the price it rests / triggers at, a trailing stop at its activation
+        let stop = |limit: Option<f64>| Kind::Stop { trigger: 100.0, limit, by_mark: false };
+        assert!(check(&req(stop(Some(106.0)), 1.0, false), 0.0, &CTX, &l).is_err());
+        assert!(check(&req(stop(None), 1.0, false), 0.0, &CTX, &l).is_ok());
+        assert!(check(&req(Kind::Trailing { callback_pct: 1.0, activation: Some(94.0) }, 1.0, false), 0.0, &CTX, &l).is_err());
+        assert!(check(&req(Kind::Trailing { callback_pct: 1.0, activation: None }, 1.0, false), 0.0, &CTX, &l).is_ok());
     }
 
     #[test]
@@ -112,7 +136,30 @@ mod tests {
         assert!(check(&req(Kind::Market, 1.0, false), 0.0, &down, &l).unwrap_err().contains("daily loss"));
         assert!(check(&req(Kind::Market, 1.0, true), 0.0, &down, &l).is_ok());
         assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { day_pnl: Some(-199.0), ..CTX }, &l).is_ok());
-        assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { day_pnl: None, ..CTX }, &l).is_ok());
+        // unknown is not zero: with no PnL the stop cannot be checked, so opens wait (closes still pass)
+        assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { day_pnl: None, ..CTX }, &l).unwrap_err().contains("unknown"));
+        assert!(check(&req(Kind::Market, 1.0, true), 0.0, &Ctx { day_pnl: None, ..CTX }, &l).is_ok());
+        // a one-way order that only closes the position is a reduction too
+        assert!(check(&req(Kind::Market, 10.0, false), 10.0, &Ctx { day_pnl: None, ..CTX }, &l).is_ok());
+    }
+
+    #[test]
+    fn resting_orders_count_toward_the_position_cap() {
+        let l = Limits { max_pos_usdt: 5_000.0, ..Default::default() };
+        let c = Ctx { held_usdt: 4_000.0, pending_usdt: 1_500.0, ..CTX };
+        let e = check(&req(Kind::Market, 1.0, false), 0.0, &c, &l).unwrap_err();
+        assert!(e.contains("5,600") || e.contains("5600"), "{e}");
+        assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { pending_usdt: 500.0, ..c }, &l).is_ok());
+    }
+
+    #[test]
+    fn unknown_mark_or_position_value_blocks_opens() {
+        let l = Limits { max_pos_usdt: 5_000.0, ..Default::default() };
+        // a held position whose mark is missing: unknown, refused rather than counted as zero
+        assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { held_usdt: f64::NAN, ..CTX }, &l).is_err());
+        // a zero mark is no price: a market order is refused, never valued at zero
+        let o = Limits { max_order_usdt: 1_000.0, ..Default::default() };
+        assert!(check(&req(Kind::Market, 1.0, false), 0.0, &Ctx { mark: Some(0.0), ..CTX }, &o).is_err());
     }
 
     #[test]

@@ -41,6 +41,20 @@ pub fn z(x: f64, sample: &[f64]) -> Option<f64> {
 
 fn sev(z: f64) -> u8 { if z.abs() >= 8.0 { 3 } else if z.abs() >= 5.0 { 2 } else { 1 } }
 
+/// Overlapping changes over `k` bars sampled every `step`: b/a - 1 where both sides are known and
+/// positive. Missing samples are skipped, not treated as zero (which would read as a -100% move).
+fn changes(bars: &[Bar], k: usize, step: usize, f: impl Fn(&Bar) -> Option<f64>) -> Vec<f64> {
+    (k..bars.len()).step_by(step).filter_map(|j| {
+        let (a, b) = (f(&bars[j - k])?, f(&bars[j])?);
+        (a > 0.0 && b.is_finite()).then(|| b / a - 1.0)
+    }).collect()
+}
+
+/// Nearest-rank percentile of an ascending-sorted sample, rank clamped to 1..=len.
+fn pct(sorted: &[f64], p: f64) -> Option<f64> {
+    (!sorted.is_empty()).then(|| sorted[((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1])
+}
+
 /// Bars whose minute is over (the last one is usually still filling).
 pub fn complete(bars: &[Bar], now_ms: i64) -> &[Bar] {
     let n = bars.iter().rposition(|b| b.t + 60_000 <= now_ms).map_or(0, |i| i + 1);
@@ -129,19 +143,21 @@ pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
     }
     // 3. open interest vs price over 15 minutes, against the distribution of 15m changes
     if p.len() > 120 && p.iter().rev().take(16).all(|b| b.oi.is_some()) {
-        let ch = |k: usize, f: &dyn Fn(&Bar) -> f64| -> Vec<f64> { (k..p.len()).step_by(5).filter_map(|j| { let (a, b) = (f(&p[j - k]), f(&p[j])); (a > 0.0).then(|| b / a - 1.0) }).collect() };
-        let oi = |b: &Bar| b.oi.unwrap_or(0.0);
+        let oi = |b: &Bar| b.oi.filter(|v| v.is_finite() && *v > 0.0);
+        let px = |b: &Bar| (b.c.is_finite() && b.c > 0.0).then_some(b.c);
         let (n, k) = (p.len(), 15);
-        let (doi, dp) = (oi(&p[n - 1]) / oi(&p[n - 1 - k]).max(1e-12) - 1.0, p[n - 1].c / p[n - 1 - k].c.max(1e-12) - 1.0);
-        if let (Some(zo), Some(zp)) = (z(doi, &ch(k, &oi)), z(dp, &ch(k, &|b: &Bar| b.c))) {
-            if zo.abs() >= 3.0 && zp.abs() >= 1.5 {
-                let (title, dir) = match (doi > 0.0, dp > 0.0) {
-                    (true, true) => ("New longs: OI and price up", 1),
-                    (true, false) => ("New shorts: OI up, price down", -1),
-                    (false, true) => ("Short covering: OI down, price up", 1),
-                    (false, false) => ("Long unwinding: OI and price down", -1),
-                };
-                push("oi_price", sev(zo), dir, title.into(), format!("15m: OI {:+.2}%, price {:+.2}%", doi * 100.0, dp * 100.0));
+        if let (Some(a), Some(b), Some(pa), Some(pb)) = (oi(&p[n - 1]), oi(&p[n - 1 - k]), px(&p[n - 1]), px(&p[n - 1 - k])) {
+            let (doi, dp) = (b / a - 1.0, pb / pa - 1.0);
+            if let (Some(zo), Some(zp)) = (z(doi, &changes(p, k, 5, oi)), z(dp, &changes(p, k, 5, px))) {
+                if zo.abs() >= 3.0 && zp.abs() >= 1.5 {
+                    let (title, dir) = match (doi > 0.0, dp > 0.0) {
+                        (true, true) => ("New longs: OI and price up", 1),
+                        (true, false) => ("New shorts: OI up, price down", -1),
+                        (false, true) => ("Short covering: OI down, price up", 1),
+                        (false, false) => ("Long unwinding: OI and price down", -1),
+                    };
+                    push("oi_price", sev(zo), dir, title.into(), format!("15m: OI {:+.2}%, price {:+.2}%", doi * 100.0, dp * 100.0));
+                }
             }
         }
     }
@@ -179,14 +195,16 @@ pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
     if i.trades.len() >= 200 {
         let mut sz: Vec<f64> = i.trades.iter().map(|t| t.1).collect();
         sz.sort_by(f64::total_cmp);
-        // the tape only holds a few hundred prints, so its own percentile is not enough: a whale also
-        // has to be at least a tenth of a typical minute's turnover
-        let minute_usd = { let w = &p[p.len().saturating_sub(60)..]; if w.is_empty() { 0.0 } else { w.iter().map(|b| b.vol * b.c).sum::<f64>() / w.len() as f64 } };
-        let cut = sz[(sz.len() as f64 * 0.999) as usize - 1].max(sz[sz.len() / 2] * 20.0).max(minute_usd * 0.1);
-        let big: Vec<&(i64, f64, bool)> = i.trades.iter().filter(|t| t.1 >= cut && now_ms - t.0 <= 10_000).collect();
-        if let Some(t) = big.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
-            push("whale", if t.1 >= cut * 3.0 { 2 } else { 1 }, if t.2 { 1 } else { -1 },
-                format!("Whale {} ${:.0}k", if t.2 { "buy" } else { "sell" }, t.1 / 1e3), format!("{} market order at {:.6}", i.base, px(p)));
+        if let Some(p999) = pct(&sz, 0.999) {
+            // the tape only holds a few hundred prints, so its own percentile is not enough: a whale also
+            // has to be at least a tenth of a typical minute's turnover
+            let minute_usd = { let w = &p[p.len().saturating_sub(60)..]; if w.is_empty() { 0.0 } else { w.iter().map(|b| b.vol * b.c).sum::<f64>() / w.len() as f64 } };
+            let cut = p999.max(sz[sz.len() / 2] * 20.0).max(minute_usd * 0.1);
+            let big: Vec<&(i64, f64, bool)> = i.trades.iter().filter(|t| t.1 >= cut && now_ms - t.0 <= 10_000).collect();
+            if let Some(t) = big.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                push("whale", if t.1 >= cut * 3.0 { 2 } else { 1 }, if t.2 { 1 } else { -1 },
+                    format!("Whale {} ${:.0}k", if t.2 { "buy" } else { "sell" }, t.1 / 1e3), format!("{} market order at {:.6}", i.base, px(p)));
+            }
         }
     }
     // 8. a venue away from its usual premium to the composite (deviation in bp, pre-filtered on its own noise)
@@ -322,5 +340,28 @@ mod tests {
         let p: Vec<Bar> = (0..5).map(|i| bar(i, 1.0, 1.0)).collect();
         assert_eq!(complete(&p, 4 * 60_000 + 30_000).len(), 4);
         assert_eq!(complete(&p, 5 * 60_000).len(), 5);
+    }
+
+    #[test]
+    fn percentile_is_the_nearest_rank() {
+        let sz: Vec<f64> = (1..=200).map(|i| i as f64).collect();
+        assert_eq!(pct(&sz, 0.999), Some(200.0));
+        let sz: Vec<f64> = (1..=1000).map(|i| i as f64).collect();
+        assert_eq!(pct(&sz, 0.999), Some(999.0));
+        assert_eq!(pct(&[7.0], 0.999), Some(7.0));
+        assert_eq!(pct(&[], 0.999), None);
+    }
+
+    #[test]
+    fn changes_skip_missing_samples() {
+        let b = |oi: f64| Bar { oi: Some(oi), c: 100.0, ..Default::default() };
+        let bars = [b(10.0), Bar { oi: None, c: 100.0, ..Default::default() }, b(20.0), b(30.0)];
+        let oi = |x: &Bar| x.oi;
+        // a missing bar used to read as OI 0 and inject a -1.0 sample
+        assert_eq!(changes(&bars, 1, 1, oi), vec![0.5]);
+        assert_eq!(changes(&bars, 2, 1, oi), vec![1.0]);
+        // a zero base is skipped too
+        let zero = [b(0.0), b(5.0)];
+        assert!(changes(&zero, 1, 1, oi).is_empty());
     }
 }

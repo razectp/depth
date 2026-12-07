@@ -171,11 +171,18 @@ pub fn book_flow(old: &Book, new: &Book) -> Option<Flow> {
 #[derive(Default)]
 pub struct Series { pub bars: VecDeque<Bar> }
 
+/// Slack past the local clock accepted for an exchange timestamp (clock skew). A message further
+/// in the future is a bad clock: it must not push the series ahead of the live stream, which would
+/// then fall into the `t < last` branch and be dropped (the venue stalls). Old timestamps (history
+/// replay, a quiet venue catching up) stay accepted.
+const MAX_AHEAD_MS: i64 = 3_600_000;
+
 impl Series {
     /// Bar for the bucket containing `ts`, creating it if it is newer than the last one.
-    /// Messages older than the window are dropped (None).
+    /// Messages older than the window are dropped (None), as are timestamps far in the future.
     pub fn at(&mut self, ts: i64) -> Option<&mut Bar> {
         let t = ts.div_euclid(BAR_MS) * BAR_MS;
+        if t > now_ms().saturating_add(MAX_AHEAD_MS) { return None; }
         match self.bars.back().map(|b| b.t) {
             Some(last) if t < last => return self.bars.iter_mut().rev().find(|b| b.t == t),
             Some(last) if t == last => {}
@@ -419,13 +426,17 @@ impl Chain {
             let index = median(os.iter().filter_map(|o| o.index).collect());
             let published = median(os.iter().filter_map(|o| o.forward).collect());
             let parity = {
-                let mut calls: HashMap<i64, f64> = HashMap::new();
-                let mut puts: HashMap<i64, f64> = HashMap::new();
+                // keyed by the exact strike bits: a scaled integer key truncates sub-dollar
+                // strikes and pairs different strike ladders
+                let mut calls: HashMap<u64, (f64, f64)> = HashMap::new();
+                let mut puts: HashMap<u64, f64> = HashMap::new();
                 for o in &os {
-                    if let Some(m) = o.mark { (if o.call { &mut calls } else { &mut puts }).insert((o.strike * 1e6) as i64, m); }
+                    let Some(m) = o.mark.filter(|m| m.is_finite() && *m > 0.0) else { continue };
+                    if !(o.strike.is_finite() && o.strike > 0.0) { continue; }
+                    if o.call { calls.insert(o.strike.to_bits(), (o.strike, m)); } else { puts.insert(o.strike.to_bits(), m); }
                 }
-                median(calls.iter().filter_map(|(k, c)| {
-                    let (p, kf) = (puts.get(k)?, *k as f64 / 1e6);
+                median(calls.values().filter_map(|(kf, c)| {
+                    let p = puts.get(&kf.to_bits())?;
                     index.is_none_or(|ix| (kf / ix - 1.0).abs() < 0.10).then_some(kf + c - p)
                 }).collect())
             };
@@ -464,7 +475,12 @@ fn combine(venues: Vec<(f64, Vec<&Bar>)>) -> Vec<Bar> {
         }
         out
     }).collect();
+    // Union timestamps a venue may miss before its carried snapshot state (OI, funding, basis,
+    // long/short) stops counting: a disconnected venue's last values must not persist forever.
+    // CVD always carries (it is cumulative; dropping it would step the aggregate total).
+    const CARRY_MISS: usize = 10;
     let mut carry: Vec<Option<&Bar>> = vec![None; maps.len()];
+    let mut miss = vec![0usize; maps.len()];
     let mut out = Vec::with_capacity(ts.len());
     for t in ts {
         let mut b = Bar { t, ..Default::default() };
@@ -474,25 +490,36 @@ fn combine(venues: Vec<(f64, Vec<&Bar>)>) -> Vec<Bar> {
         for (i, (k, map)) in maps.iter().enumerate() {
             if let Some(x) = map.get(&t) {
                 carry[i] = Some(x);
-                b.vol += x.vol; b.buy += x.buy; b.sell += x.sell;
-                b.liq_long += x.liq_long; b.liq_short += x.liq_short;
+                miss[i] = 0;
+                if x.vol.is_finite() { b.vol += x.vol; }
+                if x.buy.is_finite() { b.buy += x.buy; }
+                if x.sell.is_finite() { b.sell += x.sell; }
+                if x.liq_long.is_finite() { b.liq_long += x.liq_long; }
+                if x.liq_short.is_finite() { b.liq_short += x.liq_short; }
                 b.flow += x.flow;
-                if x.c > 0.0 {
+                if x.c.is_finite() && x.c > 0.0 && x.o.is_finite() && x.h.is_finite() && x.l.is_finite() {
                     let w = weights[i][&t];
-                    o += x.o * k * w; h += x.h * k * w; l += x.l * k * w; c += x.c * k * w; wsum += w;
+                    if w.is_finite() {
+                        o += x.o * k * w; h += x.h * k * w; l += x.l * k * w; c += x.c * k * w; wsum += w;
+                    }
                 }
+            } else {
+                miss[i] += 1;
             }
             if let Some(x) = carry[i] {
                 b.cvd += x.cvd;
-                if let Some(v) = x.oi {
+                if miss[i] > CARRY_MISS { continue; }
+                if let Some(v) = x.oi.filter(|v| v.is_finite()) {
                     oi += v;
                     has_oi = true;
                     let w = v * x.c * k;
-                    if let Some(f) = x.funding_h { fnum += f * w; fden += w; }
-                    if let Some(f) = x.funding_settled { snum += f * w; sden += w; }
-                    if let Some(r) = x.ls { lnum += r * w; lden += w; }
+                    if w.is_finite() {
+                        if let Some(f) = x.funding_h.filter(|f| f.is_finite()) { fnum += f * w; fden += w; }
+                        if let Some(f) = x.funding_settled.filter(|f| f.is_finite()) { snum += f * w; sden += w; }
+                        if let Some(r) = x.ls.filter(|r| r.is_finite()) { lnum += r * w; lden += w; }
+                    }
                 }
-                if let Some(v) = x.basis_bps { basis.push(v); }
+                if let Some(v) = x.basis_bps.filter(|v| v.is_finite()) { basis.push(v); }
             }
         }
         let prev_c = out.last().map(|p: &Bar| p.c).unwrap_or(0.0);
@@ -615,9 +642,13 @@ impl Chain {
 
     /// 25-delta risk reversal on the expiry nearest 30 days (at least a day out).
     pub fn rr25(&self, now: i64) -> Option<f64> {
-        let ok = |o: &&Opt| o.has_info && o.delta != 0.0 && o.iv.is_some_and(|v| v > 0.0) && (o.expiry_ms - now) as f64 >= DAY_MS;
-        let exp = self.opts.values().filter(ok).map(|o| o.expiry_ms).min_by_key(|e| ((e - now) as f64 / DAY_MS - 30.0).abs() as i64)?;
-        let pick = |call: bool, target: f64| self.opts.values().filter(ok).filter(|o| o.expiry_ms == exp && o.call == call)
+        let ok = |o: &&Opt| o.has_info && o.delta.is_finite() && o.iv.is_some_and(|v| v > 0.0) && (o.expiry_ms - now) as f64 >= DAY_MS;
+        let dist = |e: i64| ((e - now) as f64 / DAY_MS - 30.0).abs();
+        // total_cmp, not `as i64`: truncating made 29.6d and 30.4d tie
+        let exp = self.opts.values().filter(ok).map(|o| o.expiry_ms).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
+        // a wing is only a 25d quote near it: a 0.5-delta option must not stand in for one
+        let pick = |call: bool, target: f64| self.opts.values().filter(ok)
+            .filter(|o| o.expiry_ms == exp && o.call == call && (o.delta - target).abs() <= 0.1)
             .min_by(|a, b| (a.delta - target).abs().total_cmp(&(b.delta - target).abs())).and_then(|o| o.iv);
         Some(pick(true, 0.25)? - pick(false, -0.25)?)
     }
@@ -675,6 +706,7 @@ impl Agg {
         v.ts = ts;
         match &m.ev {
             Event::Trade { px, qty, side } => {
+                if !(px.is_finite() && *px > 0.0 && qty.is_finite() && *qty > 0.0) { return; }
                 let signed = if *side == Side::Buy { *qty } else { -*qty };
                 // fills of one taker order (same venue, side and ms) print as one row at their VWAP,
                 // so a sweep through many levels reads as the one large order it was
@@ -719,27 +751,35 @@ impl Agg {
                 }
             }
             Event::Book { snapshot, bids, asks } => {
-                // 2x the band so the trimmed copy still reaches past the band edge
-                let before = near(&v.book, FLOW_BAND * 2.0);
+                // a snapshot replaces the whole book: diffing it against the old one would read
+                // every moved level as an add/remove (inflated OFI), so only deltas feed book flow
+                let before = (!*snapshot).then(|| near(&v.book, FLOW_BAND * 2.0));
                 v.book.apply(*snapshot, bids, asks);
                 v.fresh = m.recv;
-                if let Some(f) = book_flow(&before, &v.book) {
+                if let Some(f) = before.and_then(|b| book_flow(&b, &v.book)) {
                     for k in [(Some(ex), mk), (None, mk)] { if let Some(b) = series.entry(k).or_default().at(ts) { b.flow += f; } }
                 }
             }
-            Event::Bbo { bid, bid_qty, ask, ask_qty } => { v.bbo = Some([*bid, *bid_qty, *ask, *ask_qty]); v.fresh = m.recv; }
+            Event::Bbo { bid, bid_qty, ask, ask_qty } => {
+                if [bid, bid_qty, ask, ask_qty].iter().all(|x| x.is_finite()) {
+                    v.bbo = Some([*bid, *bid_qty, *ask, *ask_qty]);
+                    v.fresh = m.recv;
+                }
+            }
             Event::Mark { mark, index, funding, next_funding_ms } => {
+                if !(mark.is_finite() && *mark > 0.0) { return; }
                 v.mark = Some(*mark);
-                if index.is_some() { v.index = *index; }
+                if let Some(ix) = *index { if ix.is_finite() && ix > 0.0 { v.index = Some(ix); } }
                 // the settlement time moved forward: the prediction in force has just been settled
                 if let (Some(prev), Some(next)) = (v.next_funding_ms, *next_funding_ms) {
                     if next > prev && v.funding_h.is_some() { v.funding_settled = v.funding_h; }
                 }
-                if funding.is_some() { v.funding_h = *funding; }
+                if let Some(f) = *funding { if f.is_finite() { v.funding_h = Some(f); } }
                 if next_funding_ms.is_some() { v.next_funding_ms = *next_funding_ms; }
                 if mk == Market::Perp { self.update_perp_bars(ex, ts); }
             }
             Event::OpenInterest { oi, .. } => {
+                if !(oi.is_finite() && *oi >= 0.0) { return; }
                 let first = v.oi.is_none();
                 v.oi = Some(*oi);
                 if first {
@@ -762,6 +802,7 @@ impl Agg {
                 if let Some(b) = series.entry((None, mk)).or_default().at(ts) { b.oi = Some(total); }
             }
             Event::Liquidation { qty, side, .. } => {
+                if !(qty.is_finite() && *qty >= 0.0) { return; }
                 // Sell = a long was liquidated
                 if *side == Side::Sell { v.liq.0 += qty } else { v.liq.1 += qty }
                 for k in [(Some(ex), mk), (None, mk)] {
@@ -771,20 +812,30 @@ impl Agg {
                 }
             }
             Event::LongShort { kind, ratio, .. } => {
+                if !(ratio.is_finite() && *ratio >= 0.0) { return; }
                 v.ls.insert(*kind, *ratio);
                 if *kind == LsKind::Accounts {
                     if let Some(b) = series.entry((Some(ex), mk)).or_default().at(ts) { b.ls = Some(*ratio); }
                 }
             }
-            Event::BorrowRate { asset, apr } => { v.borrow_apr.insert(asset.clone(), *apr); }
+            Event::BorrowRate { asset, apr } => { if apr.is_finite() { v.borrow_apr.insert(asset.clone(), *apr); } }
             Event::Counts { snapshot, bids, asks } => {
                 let b = l3.entry((ex, mk)).or_default();
                 if *snapshot { b.infer_reset(); }
-                for (bid, lv) in [(true, bids), (false, asks)] { for &(px, q, n) in lv.iter() { b.infer_level(bid, px, q, n, ts); } }
+                for (bid, lv) in [(true, bids), (false, asks)] { for &(px, q, n) in lv.iter().filter(|(p, q, _)| p.is_finite() && q.is_finite()) { b.infer_level(bid, px, q, n, ts); } }
                 if *snapshot { b.infer_started(); }
             }
-            Event::Orders { bids, asks } => { l3.entry((ex, mk)).or_default().exact_snapshot(bids, asks, ts); }
-            Event::OrderFill { id, qty } => { if let Some(b) = l3.get_mut(&(ex, mk)) { b.exact_fill(*id, *qty, ts); } }
+            Event::Orders { bids, asks } => {
+                // direct `Event` construction bypasses `Emit::send`: filter here too (defence in depth)
+                let ok = |o: &l3::Resting| o.px.is_finite() && o.px > 0.0 && o.qty.is_finite() && o.qty >= 0.0;
+                let (b, a) = if bids.iter().all(ok) && asks.iter().all(ok) {
+                    (bids.clone(), asks.clone())
+                } else {
+                    (bids.iter().filter(|o| ok(o)).cloned().collect(), asks.iter().filter(|o| ok(o)).cloned().collect())
+                };
+                l3.entry((ex, mk)).or_default().exact_snapshot(&b, &a, ts);
+            }
+            Event::OrderFill { id, qty } => { if qty.is_finite() { if let Some(b) = l3.get_mut(&(ex, mk)) { b.exact_fill(*id, *qty, ts); } } }
             _ => {}
         }
         if matches!(m.ev, Event::Trade { .. } | Event::Bbo { .. }) { self.touch_index(mk, ts); }
@@ -883,16 +934,22 @@ impl Agg {
 
     fn weighted(&self, f: impl Fn(&Venue) -> Option<f64>) -> Option<f64> {
         let (mut num, mut den) = (0.0, 0.0);
-        for ((e, m), v) in self.venues.iter().filter(|((_, m), _)| *m == Market::Perp) {
-            if let (Some(x), Some(w)) = (f(v), v.oi_usd()) { let w = w * self.usdt(*e, *m); num += x * w; den += w; }
+        // a disconnected venue keeps its last OI/funding forever otherwise: same freshness rule
+        // as the index price and basis
+        for ((e, m), v) in self.venues.iter().filter(|((_, m), v)| *m == Market::Perp && self.live(v, Market::Perp)) {
+            if let (Some(x), Some(w)) = (f(v).filter(|x| x.is_finite()), v.oi_usd().filter(|w| w.is_finite())) {
+                let w = w * self.usdt(*e, *m);
+                if w.is_finite() { num += x * w; den += w; }
+            }
         }
         (den > 0.0).then(|| num / den)
     }
 
-    /// Total open interest in base units and USD across perp venues.
+    /// Total open interest in base units and USD across live perp venues.
     pub fn oi_total(&self) -> (f64, f64) {
-        self.venues.iter().filter(|((_, m), _)| *m == Market::Perp)
-            .fold((0.0, 0.0), |(b, u), ((e, m), v)| (b + v.oi.unwrap_or(0.0), u + v.oi_usd().unwrap_or(0.0) * self.usdt(*e, *m)))
+        self.venues.iter().filter(|((_, m), v)| *m == Market::Perp && self.live(v, Market::Perp))
+            .fold((0.0, 0.0), |(b, u), ((e, m), v)| (b + v.oi.filter(|x| x.is_finite()).unwrap_or(0.0),
+                u + v.oi_usd().filter(|x| x.is_finite()).unwrap_or(0.0) * self.usdt(*e, *m)))
     }
 
     pub fn cvd_total(&self, market: Market) -> f64 { self.cvd.get(&market).copied().unwrap_or(0.0) }
@@ -986,6 +1043,7 @@ impl Agg {
     /// from the venues that remain (the others keep streaming untouched).
     pub fn drop_venue(&mut self, ex: Exchange) {
         self.venues.retain(|(e, _), _| *e != ex);
+        self.chains.remove(&ex);
         self.series.retain(|(e, _), _| *e != Some(ex));
         self.fp.retain(|(e, _), _| *e != Some(ex));
         self.l3.retain(|(e, _), _| *e != ex);
@@ -1051,8 +1109,9 @@ impl Agg {
         let fx: HashMap<Exchange, f64> = Exchange::ALL.iter().map(|e| (*e, self.usdt(*e, Market::Perp))).collect();
         for ((e, m), s) in self.series.iter_mut() {
             let (Some(e), Market::Perp) = (e, m) else { continue };
-            for b in s.bars.iter_mut().filter(|b| b.basis_bps.is_none() && b.c > 0.0) {
-                if let Some(sp) = spot.get(&(Some(*e), b.t)).or_else(|| spot.get(&(None, b.t))) {
+            for b in s.bars.iter_mut().filter(|b| b.basis_bps.is_none() && b.c.is_finite() && b.c > 0.0) {
+                // mirror the perp guard: a zero/missing spot close must not divide
+                if let Some(sp) = spot.get(&(Some(*e), b.t)).or_else(|| spot.get(&(None, b.t))).copied().filter(|sp| sp.is_finite() && *sp > 0.0) {
                     b.basis_bps = Some((b.c * fx[e] / sp - 1.0) * 1e4);
                 }
             }
@@ -1097,8 +1156,8 @@ impl Agg {
             .chain(spot.iter().map(|x| ((None, x.t), x.c))).collect();
         for ((e, m), bars) in set.venues.iter_mut().filter(|((_, m), _)| *m == Market::Perp) {
             let _ = m;
-            for b in bars.iter_mut().filter(|b| b.basis_bps.is_none() && b.c > 0.0) {
-                if let Some(sp) = spot_at.get(&(Some(*e), b.t)).or_else(|| spot_at.get(&(None, b.t))) {
+            for b in bars.iter_mut().filter(|b| b.basis_bps.is_none() && b.c.is_finite() && b.c > 0.0) {
+                if let Some(sp) = spot_at.get(&(Some(*e), b.t)).or_else(|| spot_at.get(&(None, b.t))).copied().filter(|sp| sp.is_finite() && *sp > 0.0) {
                     b.basis_bps = Some((b.c * fx[e] / sp - 1.0) * 1e4);
                 }
             }
@@ -1712,5 +1771,145 @@ mod tests {
         assert_eq!(vol(done), Some(1.0));
         assert_eq!(vol(forming), Some(1.0));
         assert_eq!(a.venues[&(ex, mk)].cvd, 2.0);
+    }
+
+    #[test]
+    fn nan_ingestion_does_not_poison() {
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", t0, Event::Trade { px: 100.0, qty: 1.0, side: Side::Buy }));
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", t0 + 1, Event::OpenInterest { oi: 10.0, oi_usd: None }));
+        a.on(&msg(Exchange::Bybit, Market::Perp, "X", t0 + 2, Event::OpenInterest { oi: 5.0, oi_usd: None }));
+        // NaN OI, mark, funding and trade are discarded at ingestion
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", t0 + 3, Event::OpenInterest { oi: f64::NAN, oi_usd: None }));
+        a.on(&msg(Exchange::Bybit, Market::Perp, "X", t0 + 4, Event::Mark { mark: f64::NAN, index: Some(f64::NAN), funding: Some(f64::NAN), next_funding_ms: None }));
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", t0 + 5, Event::Trade { px: f64::NAN, qty: 1.0, side: Side::Sell }));
+        assert_eq!(a.oi_total().0, 15.0);
+        assert_eq!((a.venues[&(Exchange::Bybit, Market::Perp)].mark, a.trades.len()), (None, 1));
+        assert!(a.funding_oi_weighted().is_none());
+        let s = &a.series[&(None, Market::Perp)].bars;
+        assert_eq!(s.back().unwrap().oi, Some(15.0));
+        assert!(s.iter().all(|b| b.c.is_finite() && b.oi.is_some_and(f64::is_finite)));
+    }
+
+    #[test]
+    fn stale_venue_leaves_funding_and_oi() {
+        let mut a = Agg::default();
+        let at = |ex, recv: i64, ev| Msg { ex, market: Market::Perp, symbol: "X".into(), ts: recv, recv, ev };
+        let bbo = |b: f64| Event::Bbo { bid: b, bid_qty: 1.0, ask: b + 0.2, ask_qty: 1.0 };
+        for (ex, f) in [(Exchange::Bybit, 0.0001), (Exchange::Okx, 0.0003)] {
+            a.on(&at(ex, 1_000, bbo(100.0)));
+            a.on(&at(ex, 1_000, Event::Mark { mark: 100.0, index: None, funding: Some(f), next_funding_ms: None }));
+            a.on(&at(ex, 1_000, Event::OpenInterest { oi: 10.0, oi_usd: None }));
+        }
+        assert!((a.funding_oi_weighted().unwrap() - 0.0002).abs() < 1e-12);
+        // OKX goes silent; Bybit keeps updating 20 s later: OKX's last OI/funding no longer count
+        a.on(&at(Exchange::Bybit, 21_000, bbo(100.0)));
+        assert!((a.funding_oi_weighted().unwrap() - 0.0001).abs() < 1e-12);
+        assert_eq!(a.oi_total().0, 10.0);
+    }
+
+    #[test]
+    fn combine_expires_stale_carry() {
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let bar = |t, oi| Bar { t, c: 100.0, oi: Some(oi), ..Default::default() };
+        // Binance stops at t0; Bybit keeps printing for 20 more minutes
+        a.series.insert((Some(Exchange::Binance), Market::Perp), Series { bars: vec![bar(t0, 10.0)].into() });
+        a.series.insert((Some(Exchange::Bybit), Market::Perp), Series { bars: (0..21).map(|i| bar(t0 + i * BAR_MS, 5.0)).collect::<Vec<_>>().into() });
+        a.rebuild_agg(Market::Perp);
+        let s = &a.series[&(None, Market::Perp)].bars;
+        // within the bounded carry Binance's last OI still counts ...
+        assert_eq!(s[5].oi, Some(15.0));
+        // ... but not forever
+        assert_eq!(s[20].oi, Some(5.0));
+    }
+
+    #[test]
+    fn drop_venue_removes_the_option_chain() {
+        let mut a = Agg::default();
+        let exp = 2_000_000_000_000;
+        a.on(&msg(Exchange::Gate, Market::Option, "C100", 1, Event::OptionInfo { underlying: "X".into(), expiry_ms: exp, strike: 100.0, call: true }));
+        a.on(&msg(Exchange::Gate, Market::Option, "C100", 2, Event::Mark { mark: 5.0, index: Some(100.0), funding: None, next_funding_ms: None }));
+        a.on(&msg(Exchange::Gate, Market::Option, "C100", 3, Event::Greeks { mark_iv: 0.5, bid_iv: None, ask_iv: None, delta: 0.3, gamma: 0.0, vega: 0.0, theta: 0.0 }));
+        assert!(a.chains[&Exchange::Gate].iv30(1_000).is_some());
+        a.drop_venue(Exchange::Gate);
+        assert!(a.chains.is_empty());
+        assert!(a.chains.values().filter_map(|c| c.iv30(1_000)).next().is_none());
+    }
+
+    #[test]
+    fn parity_pairs_sub_dollar_strikes_exactly() {
+        let mut c = Chain::default();
+        let exp = 2_000_000_000_000;
+        // strikes whose scaled-integer keys collide (both * 1e6 truncate to 1)
+        for (sym, strike, call, mark) in [("c1", 0.0000012, true, 5.0), ("p1", 0.0000012, false, 4.0), ("c2", 0.0000014, true, 6.0), ("p2", 0.0000014, false, 4.0)] {
+            c.opts.insert(sym.into(), Opt { has_info: true, expiry_ms: exp, strike, call, mark: Some(mark), index: Some(0.0000013), ..Default::default() });
+        }
+        let e = &c.expiries()[0];
+        assert_eq!(e.forward_src, "parity");
+        let want = ((0.0000012 + 1.0) + (0.0000014 + 2.0)) / 2.0;
+        assert!((e.forward.unwrap() - want).abs() < 1e-12, "{:?}", e.forward);
+    }
+
+    #[test]
+    fn rr25_needs_a_25_delta_and_the_nearest_expiry() {
+        let day = 86_400_000;
+        let mut c = Chain::default();
+        // 29.1d and 30.8d both truncated to distance 0 before: the nearest (30.8d) must win
+        let far = (29.1 * day as f64) as i64;
+        let near = (30.8 * day as f64) as i64;
+        c.opts.insert("far".into(), Opt { has_info: true, expiry_ms: far, strike: 100.0, call: true, iv: Some(0.4), delta: 0.25, index: Some(100.0), ..Default::default() });
+        c.opts.insert("nearc".into(), Opt { has_info: true, expiry_ms: near, strike: 100.0, call: true, iv: Some(0.6), delta: 0.25, index: Some(100.0), ..Default::default() });
+        c.opts.insert("nearp".into(), Opt { has_info: true, expiry_ms: near, strike: 100.0, call: false, iv: Some(0.5), delta: -0.25, index: Some(100.0), ..Default::default() });
+        assert!((c.rr25(0).unwrap() - 0.1).abs() < 1e-12);
+        // a 0.5-delta option is not a 25d wing
+        let mut d = Chain::default();
+        d.opts.insert("c".into(), Opt { has_info: true, expiry_ms: 30 * day, strike: 100.0, call: true, iv: Some(0.6), delta: 0.5, index: Some(100.0), ..Default::default() });
+        d.opts.insert("p".into(), Opt { has_info: true, expiry_ms: 30 * day, strike: 100.0, call: false, iv: Some(0.5), delta: -0.25, index: Some(100.0), ..Default::default() });
+        assert!(d.rr25(0).is_none());
+    }
+
+    #[test]
+    fn snapshot_resets_book_flow() {
+        let mut a = Agg::default();
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", 1, Event::Book { snapshot: true, bids: vec![(100.0, 5.0)], asks: vec![(100.1, 4.0)] }));
+        // a snapshot replaces the book: no add/remove is inferred from the old levels
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", 2, Event::Book { snapshot: true, bids: vec![(100.0, 1.0)], asks: vec![(100.1, 0.5)] }));
+        let flow = |a: &Agg| a.series.get(&(Some(Exchange::Binance), Market::Perp)).and_then(|s| s.bars.back()).map(|b| b.flow);
+        assert!(flow(&a).is_none());
+        // a delta still does
+        a.on(&msg(Exchange::Binance, Market::Perp, "X", 3, Event::Book { snapshot: false, bids: vec![(100.0, 2.0)], asks: vec![(100.1, 1.0)] }));
+        let f = flow(&a).unwrap();
+        assert_eq!((f.rm_bid, f.rm_ask), (0.0, 0.0));
+        assert_eq!((f.add_bid, f.add_ask), (1.0, 0.5));
+    }
+
+    #[test]
+    fn series_rejects_far_future_and_keeps_replay() {
+        let mut s = Series::default();
+        let t = now_ms().div_euclid(BAR_MS) * BAR_MS;
+        assert!(s.at(t - 2 * BAR_MS).is_some());
+        assert!(s.at(t).is_some());
+        // a bogus far-future exchange timestamp must not create a future bar
+        assert!(s.at(t + 2 * 24 * 3_600_000).is_none());
+        // real messages still land, and old timestamps still find their bar (history replay)
+        assert_eq!(s.at(t + 1).map(|b| b.t), Some(t));
+        assert_eq!(s.at(t - 2 * BAR_MS + 5).map(|b| b.t), Some(t - 2 * BAR_MS));
+        // a slightly ahead timestamp (clock skew) is accepted
+        assert_eq!(s.at(t + BAR_MS).map(|b| b.t), Some(t + BAR_MS));
+    }
+
+    #[test]
+    fn basis_skips_a_zero_spot_close() {
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let k = |i: i64, c: f64| Kline { t: t0 + i * BAR_MS, o: c, h: c, l: c, c, vol: 1.0, buy: None };
+        a.load_history(Exchange::Okx, Market::Spot, &History { klines: vec![k(0, 0.0), k(1, 100.0)], ..Default::default() });
+        a.load_history(Exchange::Okx, Market::Perp, &History { klines: vec![k(0, 100.0), k(1, 101.0)], ..Default::default() });
+        a.finish_history();
+        let s = &a.series[&(Some(Exchange::Okx), Market::Perp)].bars;
+        assert_eq!(s[0].basis_bps, None);
+        assert!((s[1].basis_bps.unwrap() - 100.0).abs() < 1e-9);
     }
 }

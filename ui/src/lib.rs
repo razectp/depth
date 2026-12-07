@@ -129,7 +129,8 @@ pub fn fmt_px(v: f64) -> String {
 
 /// Decimals needed to tell `step`-spaced prices apart (book levels, grouping).
 pub fn step_dp(step: f64) -> usize {
-    (0..10).find(|d| { let x = step * 10f64.powi(*d as i32); (x - x.round()).abs() < 1e-6 * x.max(1.0) }).unwrap_or(10)
+    // relative tolerance: an absolute 1e-6 would call any sub-micro step a whole number (0 decimals)
+    (0..10).find(|d| { let x = step * 10f64.powi(*d as i32); (x - x.round()).abs() < 1e-9 * x.max(1.0) }).unwrap_or(10)
 }
 
 /// `d` decimals with thousands separators.
@@ -319,8 +320,8 @@ pub struct App {
     prefs: settings::Prefs,
     settings: settings::SettingsView,
     command: command::CommandBar,
-    /// coin and market before the last switch (BACK goes there, and BACK again comes back)
-    back: Option<(String, Market)>,
+    /// coin, market and quote before the last switch (BACK goes there, and BACK again comes back)
+    back: Option<(String, Market, String)>,
     /// the keys and commands sheet (HELP)
     help: bool,
     /// status for a Depth keyboard's lights (raw HID thread)
@@ -356,6 +357,8 @@ pub struct App {
     route: depth::route::Policy,
     /// actions from the panels, applied at the next frame
     pending_base: Option<String>,
+    /// quote requested with the base (`set_quote`); None on a plain pair switch, which returns to USDT
+    pending_quote: Option<String>,
     pending_mode: Option<Market>,
     pending_restart: bool,
     /// chart layout ("1", "2", "2v", "3", "4"), the active cell (the toolbar drives `chart`, shown
@@ -369,6 +372,8 @@ pub struct App {
     pick_cell: Option<usize>,
     /// (symbol, account fills version) the chart's own fills were read from the db for
     fills_key: (String, u64),
+    /// a fills read running off the UI thread: what it is for, and where its rows arrive
+    fills_job: Option<((String, u64), std::sync::mpsc::Receiver<(String, u64, Vec<depth::trade::Fill>)>)>,
     /// time of the newest trade log entry already toasted
     log_seen: i64,
     /// account.fill_seq already sounded
@@ -481,8 +486,8 @@ impl App {
             rate: (Instant::now(), 0, 0.0),
             shot: env("T1_SHOT").map(|p| (p, env("T1_SHOT_AFTER").and_then(|s| s.parse().ok()).unwrap_or(30.0))),
             shot_sent: false, demo_seeded: false, started: Instant::now(), last_frame: Instant::now(),
-            route: st.route.clone().unwrap_or_default(), pending_base: None, pending_mode: None, pending_restart: false,
-            layout, cell: st.cell.unwrap_or(0), others: st.charts.unwrap_or_default(), fills_key: Default::default(), log_seen: now_ms(), fill_seen: 0,
+            route: st.route.clone().unwrap_or_default(), pending_base: None, pending_quote: None, pending_mode: None, pending_restart: false,
+            layout, cell: st.cell.unwrap_or(0), others: st.charts.unwrap_or_default(), fills_key: Default::default(), fills_job: None, log_seen: now_ms(), fill_seen: 0,
             st: (Default::default(), Instant::now(), true), order: Default::default(), hot_trade: vec![], venue_toggle: None, coins_preloaded: false, order_panel: st.order_panel.unwrap_or(true), top: Default::default(), venue_pages: Default::default(),
             account: Default::default(), hunter, feeds: HashMap::new(), pick_cell: None,
         };
@@ -523,10 +528,17 @@ impl App {
             if !hunting {
                 // a cell's pair button opened it: the pick goes to that cell
                 let cell = self.pick_cell.and_then(|k| self.others.iter().find(|o| o.0 == k)).map(|o| o.1.sym.clone()).filter(|s| !s.is_empty());
-                if let Some(b) = self.picker.show(ui, cell.as_deref().unwrap_or(&self.eng.base), &tickers) {
+                let shown = cell.as_deref().unwrap_or(&self.eng.base);
+                // a pinned cell is a USDT feed; the header button names the pair actually on screen
+                let quote = if cell.is_some() { "USDT" } else { self.eng.quote.as_str() };
+                if let Some((b, q)) = self.picker.show(ui, shown, quote, &tickers) {
                     match self.pick_cell.and_then(|k| self.others.iter_mut().find(|o| o.0 == k)) {
                         Some(o) => if o.1.sym != b { o.1.sym = b; o.1.reset_view(); o.1.src = None; },
-                        None => if b != self.eng.base { *new_base = Some(b); },
+                        None => {
+                            let (nb, nq) = picker::apply_pick(&self.eng.base, &b, &q);
+                            self.pending_quote = Some(nq);
+                            if let Some(b) = nb { *new_base = Some(b); }
+                        }
                     }
                 }
                 if !self.picker.open { self.pick_cell = None; }
@@ -603,8 +615,9 @@ impl App {
                 Act::Settings => self.settings.open = true,
                 Act::Command => self.command.open = true,
                 Act::Help => self.help = true,
-                Act::Back => if let Some((b, m)) = self.back.clone() {
+                Act::Back => if let Some((b, m, q)) = self.back.clone() {
                     if b != self.eng.base { self.pending_base = Some(b); }
+                    self.pending_quote = Some(q);
                     if m != self.mode { self.pending_mode = Some(m); }
                 },
                 Act::OrderPanel => self.order_panel = !self.order_panel,
@@ -641,8 +654,8 @@ impl App {
         }
         let Some(item) = self.tray.as_mut() else { return };
         let m = match self.mode { Market::Margin | Market::Option => Market::Spot, m => m };
-        let chg = self.eng.tickers.lock().unwrap().iter().find(|t| t.base == self.eng.base).map(|t| t.chg_pct);
-        let sym = depth::trade::symbol(&self.eng.base);
+        let chg = self.eng.tickers.lock().unwrap().iter().find(|t| t.base == self.eng.base && t.quote.eq_ignore_ascii_case(&self.eng.quote)).map(|t| t.chg_pct);
+        let sym = self.eng.symbol();
         let acc = self.eng.account.lock().unwrap();
         let here: f64 = acc.positions.iter().filter(|p| p.symbol == sym).map(|p| p.upnl).sum();
         // short: a crowded menu bar pushes long items over the app menus. The change and the exact
@@ -651,7 +664,7 @@ impl App {
         if acc.positions.iter().any(|p| p.symbol == sym) { title.push((format!(" {}{}", if here < 0.0 { "−" } else { "+" }, chart::fmt_usd_short(here.abs())), Some(if here < 0.0 { dn() } else { up() }))); }
         let mut lines: Vec<String> = acc.positions.iter().map(|p| {
             let roe = if p.margin > 0.0 { format!(" ({:+.1}%)", p.upnl / p.margin * 100.0) } else { String::new() };
-            format!("{} {} {} · {}{roe}", p.symbol.trim_end_matches("USDT"), if p.side == depth::Side::Buy { t("tr.long_s") } else { t("tr.short_s") }, fmt_qty(p.qty), order::signed(p.upnl))
+            format!("{} {} {} · {}{roe}", p.symbol.strip_suffix("USDT").or_else(|| p.symbol.strip_suffix("USDC")).unwrap_or(&p.symbol), if p.side == depth::Side::Buy { t("tr.long_s") } else { t("tr.short_s") }, fmt_qty(p.qty), order::signed(p.upnl))
         }).collect();
         if acc.positions.len() > 1 { lines.push(format!("uPnL {}", order::signed(acc.positions.iter().map(|p| p.upnl).sum()))); }
         drop(acc);
@@ -662,7 +675,7 @@ impl App {
         let spark: Vec<f64> = a.series.get(&(None, m)).map(|s| s.bars.iter().rev().take(60).map(|b| b.c).collect::<Vec<_>>().into_iter().rev().collect()).unwrap_or_default();
         let acc = self.eng.account.lock().unwrap();
         let rows: Vec<(String, bool, f64, f64, Option<f64>)> = acc.positions.iter()
-            .map(|p| (p.symbol.trim_end_matches("USDT").to_string(), p.side == depth::Side::Buy, p.qty, p.upnl, (p.margin > 0.0).then(|| p.upnl / p.margin * 100.0))).collect();
+            .map(|p| (p.symbol.strip_suffix("USDT").or_else(|| p.symbol.strip_suffix("USDC")).unwrap_or(&p.symbol).to_string(), p.side == depth::Side::Buy, p.qty, p.upnl, (p.margin > 0.0).then(|| p.upnl / p.margin * 100.0))).collect();
         drop(acc);
         const PW: f32 = 320.0;
         let ph = 212.0 + rows.len().min(6) as f32 * 40.0 + if rows.is_empty() { 0.0 } else { 34.0 };
@@ -690,6 +703,7 @@ impl App {
             .with_decorations(cfg!(target_os = "macos")).with_titlebar_shown(false).with_title_shown(false)
             .with_titlebar_buttons_shown(false).with_fullsize_content_view(true);
         let base = self.eng.base.clone();
+        let quote = self.eng.quote.clone();
         let (price, mkt) = (a.mid(m), self.mode);
         let mut out: Option<bool> = None; // Some(true): open Depth, Some(false): just close
         let mut focused = had_focus;
@@ -697,7 +711,7 @@ impl App {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(popup_bg()).inner_margin(egui::Margin::symmetric(16, 14))).show(root, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{base}/USDT")).font(prop_s(13.5)).color(fg_strong()));
+                    ui.label(RichText::new(format!("{base}/{quote}")).font(prop_s(13.5)).color(fg_strong()));
                     ui.label(RichText::new(t(MODES.iter().find(|x| x.0 == mkt).map_or("mode.perp", |x| x.1))).font(prop(12.0)).color(mu()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(c) = chg { kit::chip(ui, &format!("{c:+.2}%"), if c >= 0.0 { kit::Tone::Up } else { kit::Tone::Down }); }
@@ -782,7 +796,7 @@ impl App {
     /// symbol (blinking past -10 % ROE), resting orders, a confirmation waiting or an order rejected
     /// in the last 10 s, the order panel's Close tab, the market and the chart interval.
     fn kbd_state(&self) -> kbd::State {
-        let sym = depth::trade::symbol(&self.eng.base);
+        let sym = self.eng.symbol();
         let mut f = 0;
         if self.rate.2 > 0.0 && self.rate.0.elapsed() < Duration::from_secs(3) { f |= kbd::LIVE; }
         {
@@ -909,7 +923,7 @@ impl App {
         };
         let [bin, byb, okx] = mids[..] else { return };
         self.demo_seeded = true;
-        let sym = depth::trade::symbol(&self.eng.base);
+        let sym = self.eng.symbol();
         let req = |pos: depth::Side, kind: depth::trade::Kind, usd: f64, px: f64| depth::trade::OrderReq {
             symbol: sym.clone(), pos, close: false, kind, qty: usd / px, client_id: None, attach: None };
         use depth::{trade::{Kind, Tif}, Side::{Buy, Sell}};
@@ -1044,6 +1058,7 @@ impl App {
                     if let Some(o) = o { self.eng.replace_order(&o, false, px, o.qty, ctx); }
                 }
                 chart::ChartAct::Move(chart::LineAct::Preview(field), px) => self.order.set_preview(field, px),
+                chart::ChartAct::Move(chart::LineAct::Protect(_), _) => {}
                 chart::ChartAct::Cancel(chart::LineAct::Order(ex, id)) => {
                     let o = self.eng.account.lock().unwrap().orders.iter().find(|o| o.ex == ex && o.id == id).cloned();
                     if let Some(o) = o { self.eng.cancel(&o, ctx); }
@@ -1053,6 +1068,9 @@ impl App {
                     if let Some(x) = x { self.eng.cancel_tpsl(&x, ctx); }
                 }
                 chart::ChartAct::Cancel(_) => {}
+                chart::ChartAct::Protect { ex, symbol, pos, take_profit, price, stop_limit, qty, id } => {
+                    self.eng.place_protect(ex, symbol, pos, take_profit, price, stop_limit, qty, id, ctx);
+                }
                 chart::ChartAct::Move(chart::LineAct::TpSl(ex, id), px) => {
                     let mut acc = self.eng.account.lock().unwrap();
                     let Some(tp) = acc.tpsl.iter().find(|x| x.ex == ex && x.id == id).cloned() else { continue };
@@ -1077,7 +1095,7 @@ impl App {
         let market = cell_market(self.mode);
         self.feeds.retain(|b, f| want.iter().any(|w| w.0 == *b) && f.market == market);
         for (b, tf) in want {
-            let f = self.feeds.entry(b.clone()).or_insert_with(|| self.eng.cell_feed(&b, market, ctx));
+            let f = self.feeds.entry(b.clone()).or_insert_with(|| self.eng.cell_feed(&b, "USDT", market, ctx));
             f.ensure_tf(chart::native_tf(tf) as u32, ctx);
         }
         // T1_DIAG: each feed's state every 5 s (checks without a screen)
@@ -1184,6 +1202,8 @@ impl App {
 
     fn frame(&mut self, ui: &mut Ui) {
         set_light(ui.ctx().theme() == egui::Theme::Light);
+        // every script of this frame shares one time budget
+        script::begin_frame();
         charting::style::set(theme::chart_style());
         // Frame cap: macOS stops vsync-throttling occluded / off-space windows, and then every
         // repaint request renders immediately, piling up GPU command buffers (GBs within
@@ -1223,6 +1243,18 @@ impl App {
         {
             // the header's stats come from the state document, built before the agg lock (it takes it itself)
             let hdr_st = self.state_doc();
+            let (book_tick, book_step) = {
+                let acc = self.eng.account.lock().unwrap();
+                let sym = self.eng.symbol();
+                let spot = matches!(self.mode, Market::Spot | Market::Margin);
+                let key = |ex: Exchange| {
+                    let s = if spot { format!("spot:{sym}") } else { sym.clone() };
+                    acc.rules.get(&(ex, s)).copied()
+                };
+                // a single venue uses its own rules; the aggregated book uses the order ticket's venue
+                let r = self.book.src.and_then(&key).or_else(|| key(self.trade.ex));
+                (r.map(|r| r.tick).filter(|t| *t > 0.0), r.map(|r| r.step).filter(|s| *s > 0.0))
+            };
             let agg = self.eng.agg.clone();
             let mut a = agg.lock().unwrap();
             let stats_arc = self.eng.stats.clone();
@@ -1314,20 +1346,29 @@ impl App {
                     self.venue_pages = vp;
                     a = agg.lock().unwrap();
                 } else {
-                    panel.show(ui, |ui| self.book.show(ui, &a, self.mode, &self.eng.venues().into_iter().collect(), &self.eng.base.clone()));
+                    panel.show(ui, |ui| self.book.show(ui, &a, self.mode, &self.eng.venues().into_iter().collect(), &self.eng.base.clone(), book_tick, book_step));
                 }
                 if let Some(c) = self.book.clicked.take() { self.trade.fill = Some(c); }
             }
             // positions and resting orders of the traded symbol, drawn on the chart
             {
-                let sym = depth::trade::symbol(&self.eng.base);
-                // own fills: re-read from the db when the symbol changes or new ones were stored
-                // (backfill_fills locks the account itself: before `acc` below)
-                let ver = self.eng.account.lock().unwrap().fills_ver;
-                if self.mode == Market::Perp && (self.fills_key.0 != sym || self.fills_key.1 != ver) {
-                    if self.fills_key.0 != sym { self.eng.backfill_fills(&sym, ui.ctx()); }
-                    self.fills_key = (sym.clone(), ver);
-                    self.chart.fills = depth::db::fills(&sym, now_ms() - 30 * 86_400_000);
+                let sym = self.eng.symbol();
+                // own fills: re-read from the db when the symbol changes or new ones were stored,
+                // on a worker (the shared sqlite connection may be busy with background writers)
+                let target = (sym.clone(), self.eng.account.lock().unwrap().fills_ver);
+                if let Some((want, rx)) = self.fills_job.take() {
+                    match rx.try_recv() {
+                        Ok((s, v, f)) => { if (s.clone(), v) == target { self.chart.fills = f; self.fills_key = (s, v); } }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => self.fills_job = Some((want, rx)),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                    }
+                }
+                if self.mode == Market::Perp && self.fills_key != target && self.fills_job.is_none() {
+                    if self.fills_key.0 != sym { self.chart.fills.clear(); self.eng.backfill_fills(&sym, ui.ctx()); }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (s, ctx, since, v) = (sym.clone(), ui.ctx().clone(), now_ms() - 30 * 86_400_000, target.1);
+                    std::thread::spawn(move || { let f = depth::db::fills(&s, since); let _ = tx.send((s, v, f)); ctx.request_repaint(); });
+                    self.fills_job = Some((target, rx));
                 }
                 let acc = self.eng.account.lock().unwrap();
                 // venue answers (orders, cancels, moves) toast on the chart, a failure before a success;
@@ -1344,10 +1385,19 @@ impl App {
                     }
                     self.fill_seen = acc.fill_seq;
                 }
-                let mut lines: Vec<chart::ChartLine> = acc.positions.iter().filter(|p| p.symbol == sym).map(|p| chart::ChartLine {
-                    price: p.entry, ex: Some(p.ex), col: if p.side == depth::Side::Buy { up() } else { dn() },
-                    tag: if p.side == depth::Side::Buy { t("tr.long_s") } else { t("tr.short_s") }.to_string(),
-                    sub: format!("{}@{} · {:+.2}", fmt_qty(p.qty), fmt_px(p.entry), p.upnl), act: None,
+                let mut lines: Vec<chart::ChartLine> = acc.positions.iter().filter(|p| p.symbol == sym).map(|p| {
+                    let act = if depth::trade::caps(p.ex).tpsl {
+                        let pick = |tp: bool| acc.tpsl.iter().filter(|x| x.ex == p.ex && x.symbol == p.symbol && x.pos == p.side && x.take_profit == tp).map(|x| (x.id.clone(), x.qty)).collect();
+                        Some(chart::LineAct::Protect(chart::ProtectSrc {
+                            ex: p.ex, symbol: p.symbol.clone(), pos: p.side, mark: p.mark, pos_qty: p.qty,
+                            tp: pick(true), sl: pick(false), locked: None, id: None, own_qty: None,
+                        }))
+                    } else { None };
+                    chart::ChartLine {
+                        price: p.entry, ex: Some(p.ex), col: if p.side == depth::Side::Buy { up() } else { dn() },
+                        tag: if p.side == depth::Side::Buy { t("tr.long_s") } else { t("tr.short_s") }.to_string(),
+                        sub: format!("{}@{} · {:+.2}", fmt_qty(p.qty), fmt_px(p.entry), p.upnl), act,
+                    }
                 }).collect();
                 lines.extend(acc.orders.iter().filter(|o| o.symbol == sym && o.price > 0.0).map(|o| chart::ChartLine {
                     price: o.price, col: if o.side == depth::Side::Buy { up() } else { dn() }.linear_multiply(0.75),
@@ -1363,11 +1413,19 @@ impl App {
                     tag: "Liq.".into(), sub: format!("@{}", fmt_px(l)), act: None,
                 })));
                 // take-profit / stop-loss triggers
-                lines.extend(acc.tpsl.iter().filter(|x| x.symbol == sym).map(|x| chart::ChartLine {
-                    price: x.trigger_px, ex: Some(x.ex), col: if x.take_profit { up() } else { dn() }.linear_multiply(0.8),
-                    tag: if x.take_profit { "TP" } else { "SL" }.into(),
-                    sub: format!("{}@{}", x.qty.map(fmt_qty).unwrap_or_else(|| t("tr.whole").to_string()), fmt_px(x.trigger_px)),
-                    act: Some(chart::LineAct::TpSl(x.ex, x.id.clone())),
+                lines.extend(acc.tpsl.iter().filter(|x| x.symbol == sym).map(|x| {
+                    let (mark, pos_qty) = acc.positions.iter().find(|p| p.ex == x.ex && p.symbol == x.symbol && p.side == x.pos).map(|p| (p.mark, p.qty)).unwrap_or((0.0, 0.0));
+                    let pick = |tp: bool| acc.tpsl.iter().filter(|t| t.ex == x.ex && t.symbol == x.symbol && t.pos == x.pos && t.take_profit == tp).map(|t| (t.id.clone(), t.qty)).collect();
+                    chart::ChartLine {
+                        price: x.trigger_px, ex: Some(x.ex), col: if x.take_profit { up() } else { dn() }.linear_multiply(0.8),
+                        tag: if x.take_profit { "TP" } else { "SL" }.into(),
+                        sub: format!("{}@{}", x.qty.map(fmt_qty).unwrap_or_else(|| t("tr.whole").to_string()), fmt_px(x.trigger_px)),
+                        act: Some(chart::LineAct::Protect(chart::ProtectSrc {
+                            ex: x.ex, symbol: x.symbol.clone(), pos: x.pos, mark, pos_qty,
+                            tp: pick(true), sl: pick(false),
+                            locked: Some(x.take_profit), id: Some(x.id.clone()), own_qty: x.qty,
+                        })),
+                    }
                 }));
                 // the order being typed in the panel (perp), draggable to change its price
                 if self.mode == Market::Perp && self.order_panel {
@@ -1397,7 +1455,14 @@ impl App {
         }
         if let Some(b) = self.pending_base.take() { new_base = Some(b); }
         if let Some(m) = self.pending_mode.take() { new_mode = Some(m); }
-        if new_base.as_ref().is_some_and(|b| *b != self.eng.base) || new_mode.is_some_and(|m| m != self.mode) { self.back = Some((self.eng.base.clone(), self.mode)); }
+        let explicit_quote = self.pending_quote.take();
+        let base_switch = new_base.as_ref().is_some_and(|b| *b != self.eng.base);
+        // a named quote is kept even when it already matches the screen, so ETH/USDC opened from BTC/USDC
+        // stays USDC. A base change that names no quote (the Hunter, a plain switch) returns to USDT.
+        let next_quote = picker::resolve_quote(&self.eng.quote, explicit_quote.as_deref(), base_switch);
+        let quote_switch = next_quote != self.eng.quote;
+        if base_switch || quote_switch || new_mode.is_some_and(|m| m != self.mode) { self.back = Some((self.eng.base.clone(), self.mode, self.eng.quote.clone())); }
+        if quote_switch { self.eng.quote = next_quote; }
         restart |= std::mem::take(&mut self.pending_restart);
         if let Some((e, on)) = self.venue_toggle.take() {
             self.eng.set_venue(e, on, &ctx);
@@ -1406,8 +1471,8 @@ impl App {
                 if self.book.src == Some(e) { self.book.src = None; }
             }
         }
-        if new_base.is_some() || restart {
-            let switched = new_base.is_some();
+        if new_base.is_some() || quote_switch || restart {
+            let switched = new_base.is_some() || quote_switch;
             let b = new_base.unwrap_or_else(|| self.eng.base.clone());
             self.eng.start(&b, &ctx);
             if self.mode != Market::Perp && self.mode != Market::Spot { self.eng.ensure(self.mode); }
@@ -1422,7 +1487,11 @@ impl App {
             self.rate = (Instant::now(), 0, 0.0);
         }
         // a market chosen (pill, hotkey, command, a Hunter row) leaves the Hunter page
-        if let Some(m) = new_mode { self.mode = m; self.eng.ensure(m); self.hunter.open = false; }
+        if let Some(m) = new_mode {
+            // the other mode's book / chart click must not land in this mode's ticket
+            if m != self.mode { self.trade.fill = None; }
+            self.mode = m; self.eng.ensure(m); self.hunter.open = false;
+        }
         // T1_SETTINGS=<tab>: open the settings dialog once (screenshots)
         if let Some(n) = std::env::var("T1_SETTINGS").ok().and_then(|s| s.parse().ok()) { if !self.shot_sent && self.started.elapsed().as_secs() < 2 { self.settings.open_tab(n); } }
         // T1_COMMAND=<text>: open the command bar with that text once (screenshots)
@@ -1433,7 +1502,11 @@ impl App {
             let binds = hotkeys::complete(&self.prefs.hotkeys);
             for c in self.command.show(&ctx, &tickers, &binds).unwrap_or_default() {
                 match c {
-                    command::Cmd::Base(b) => if b != self.eng.base { self.pending_base = Some(b) },
+                    command::Cmd::Base { base, quote } => {
+                        let (nb, nq) = picker::apply_pick(&self.eng.base, &base, &quote);
+                        self.pending_quote = Some(nq);
+                        if let Some(b) = nb { self.pending_base = Some(b); }
+                    }
                     command::Cmd::Mode(m) => if m != self.mode { self.pending_mode = Some(m) },
                     command::Cmd::Tf(tf) => self.chart.tf = tf,
                     command::Cmd::Venue(e) => { let _ = self.call(&ctx, &serde_json::json!({"op": "set_trade_venue", "ex": native::ex_name(e)})); }

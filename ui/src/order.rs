@@ -1542,7 +1542,7 @@ pub(crate) fn tpsl_modal(sheet: &mut Option<TpSlSheet>, ui: &mut Ui, st: &Value,
         let long = sh.side == "long";
         let sign = if long { 1.0 } else { -1.0 };
         let (qty, entry, mark) = (f(&p["qty"]).unwrap_or(0.0), f(&p["entry"]).unwrap_or(0.0), f(&p["mark"]).unwrap_or(0.0));
-        let base = sh.symbol.trim_end_matches("USDT").to_string();
+        let base = sh.symbol.strip_suffix("USDT").or_else(|| sh.symbol.strip_suffix("USDC")).unwrap_or(&sh.symbol).to_string();
         let here = sh.symbol == s(&st["trade"]["symbol"]);
         let (step, tick) = if here { (f(&st["trade"]["step"]), f(&st["trade"]["tick"])) } else { (None, None) };
         // ROE % works on the position's effective leverage (notional at entry / margin, the Positions

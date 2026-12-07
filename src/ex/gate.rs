@@ -93,12 +93,12 @@ async fn multiplier(url: &str) -> (f64, Option<f64>) {
     }
 }
 
-/// {"channel": "...", "event": "update"|"all", "result": ...}; returns (channel, result)
-fn unwrap(f: Frame) -> Option<(String, Value)> {
+/// {"channel": "...", "event": "update"|"all", "result": ...}; returns (channel, event, result)
+fn unwrap(f: Frame) -> Option<(String, String, Value)> {
     let Frame::Text(t) = f else { return None };
     let mut v: Value = serde_json::from_str(t).ok()?;
-    if !matches!(v["event"].as_str(), Some("update" | "all")) { return None; }
-    Some((v["channel"].as_str()?.to_string(), v["result"].take()))
+    let event = v["event"].as_str().filter(|e| matches!(*e, "update" | "all"))?.to_string();
+    Some((v["channel"].as_str()?.to_string(), event, v["result"].take()))
 }
 
 /// results are either one object or an array of them
@@ -109,13 +109,15 @@ fn each(v: &Value) -> Vec<&Value> {
 fn side_of(size: f64) -> Side { if size < 0.0 { Side::Sell } else { Side::Buy } }
 
 fn on_spot(e: &Emit, f: Frame) {
-    let Some((ch, d)) = unwrap(f) else { return };
+    let Some((ch, _, d)) = unwrap(f) else { return };
     match ch.as_str() {
         "spot.trades" => {
             let side = if d["side"] == "sell" { Side::Sell } else { Side::Buy };
             e.send(d["currency_pair"].as_str().unwrap_or(""), num(&d["create_time_ms"]) as i64,
                 Event::Trade { px: num(&d["price"]), qty: num(&d["amount"]), side });
         }
+        // spot.order_book pushes the whole top-N book every time (docs: limited-level snapshot,
+        // even though its event is "update"), so each message replaces the book
         "spot.order_book" => e.send(d["s"].as_str().unwrap_or(""), d["t"].as_i64().unwrap_or(0),
             Event::Book { snapshot: true, bids: levels(&d["bids"]), asks: levels(&d["asks"]) }),
         "spot.book_ticker" => e.send(d["s"].as_str().unwrap_or(""), d["t"].as_i64().unwrap_or(0),
@@ -126,7 +128,7 @@ fn on_spot(e: &Emit, f: Frame) {
 
 /// `hours` = funding interval; funding is emitted per hour
 fn on_perp(e: &Emit, mult: f64, hours: Option<f64>, f: Frame) {
-    let Some((ch, d)) = unwrap(f) else { return };
+    let Some((ch, ev, d)) = unwrap(f) else { return };
     let lv = |v: &Value| v.as_array().map(|a| a.iter().map(|l| (num(&l["p"]), num(&l["s"]) * mult)).collect()).unwrap_or_default();
     match ch.as_str() {
         // size sign = taker side
@@ -135,8 +137,9 @@ fn on_perp(e: &Emit, mult: f64, hours: Option<f64>, f: Frame) {
             e.send(t["contract"].as_str().unwrap_or(""), t["create_time_ms"].as_i64().unwrap_or(0),
                 Event::Trade { px: num(&t["price"]), qty: size.abs() * mult, side: side_of(size) });
         },
+        // the legacy channel sends event "all" for the full book and "update" for changes
         "futures.order_book" => e.send(d["contract"].as_str().unwrap_or(""), d["t"].as_i64().unwrap_or(0),
-            Event::Book { snapshot: true, bids: lv(&d["bids"]), asks: lv(&d["asks"]) }),
+            Event::Book { snapshot: ev == "all", bids: lv(&d["bids"]), asks: lv(&d["asks"]) }),
         "futures.book_ticker" => e.send(d["s"].as_str().unwrap_or(""), d["t"].as_i64().unwrap_or(0),
             Event::Bbo { bid: num(&d["b"]), bid_qty: num(&d["B"]) * mult, ask: num(&d["a"]), ask_qty: num(&d["A"]) * mult }),
         "futures.tickers" => for t in each(&d) {
@@ -189,7 +192,7 @@ async fn option_names(underlying: &str) -> anyhow::Result<Vec<String>> {
 
 /// `fwd` remembers the last forward per contract so Forward is only sent on change
 fn on_option(e: &Emit, mult: f64, fwd: &mut std::collections::HashMap<String, f64>, f: Frame) {
-    let Some((ch, d)) = unwrap(f) else { return };
+    let Some((ch, _, d)) = unwrap(f) else { return };
     match ch.as_str() {
         "options.contract_tickers" => for t in each(&d) {
             let sym = t["name"].as_str().unwrap_or("");
@@ -306,4 +309,23 @@ async fn all(urls: Vec<String>) -> anyhow::Result<Vec<Value>> {
 fn tidy(mut k: Vec<Kline>, start: i64, end: i64, bars: usize, tf: u32) -> Vec<Kline> {
     k.retain(|x| x.t >= start && x.c.is_finite());
     continuous_tf(k, end, bars, tf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_book_events_distinguish_full_and_incremental() {
+        let all = r#"{"channel":"futures.order_book","event":"all","result":{
+            "contract":"BTC_USDT","t":1,"bids":[{"p":"100","s":"1"}],"asks":[{"p":"101","s":"2"}]}}"#;
+        let (ch, ev, d) = unwrap(Frame::Text(all)).unwrap();
+        assert_eq!((ch.as_str(), ev.as_str()), ("futures.order_book", "all"));
+        assert_eq!(d["contract"], "BTC_USDT");
+        let upd = r#"{"channel":"futures.order_book","event":"update","result":{"contract":"BTC_USDT","t":2,"bids":[],"asks":[]}}"#;
+        assert_eq!(unwrap(Frame::Text(upd)).unwrap().1, "update");
+        // subscription acknowledgements are not book data
+        let ack = r#"{"channel":"futures.order_book","event":"subscribe","result":{"status":"success"}}"#;
+        assert!(unwrap(Frame::Text(ack)).is_none());
+    }
 }

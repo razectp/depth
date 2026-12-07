@@ -39,7 +39,7 @@ pub struct Scan {
     /// (venue, market, buy aggressor) -> (ts, qty, px), oldest first
     prints: HashMap<(Exchange, Market, bool), VecDeque<(i64, f64, f64)>>,
     /// (venue, market, resting bid, price key)
-    ice: HashMap<(Exchange, Market, bool, i64), Ice>,
+    ice: HashMap<(Exchange, Market, bool, u64), Ice>,
     /// last `significant` pass (engine, every 5 s): what is running now (book tags)
     pub found: (Vec<Clip>, Vec<Iceberg>),
     /// every detection of the last 30 min by key, latest state (chart marks stay after an algo stops)
@@ -50,7 +50,7 @@ const SEEN_MS: i64 = 30 * 60_000;
 
 /// Stable key per algo: venue, market, side and size bucket (slicer) or price (iceberg).
 pub fn clip_key(c: &Clip) -> String { format!("clip {:?} {:?} {} {:?}", c.ex, c.market, c.buy, size_key(c.qty)) }
-pub fn ice_key(i: &Iceberg) -> String { format!("ice {:?} {:?} {} {}", i.ex, i.market, i.bid, px_key(i.px)) }
+pub fn ice_key(i: &Iceberg) -> String { format!("ice {:?} {:?} {} {:?}", i.ex, i.market, i.bid, i.px) }
 
 /// Size bucket: 3 significant digits (exact-size clips land in one bucket).
 fn size_key(q: f64) -> (i32, i64) {
@@ -58,7 +58,8 @@ fn size_key(q: f64) -> (i32, i64) {
     (e, (q / 10f64.powi(e)).round() as i64)
 }
 
-fn px_key(px: f64) -> i64 { (px * 1e8).round() as i64 }
+/// Exact price identity: a scaled integer key collides for cheap coins and saturates for big ones.
+fn px_key(px: f64) -> u64 { if px == 0.0 { 0 } else { px.to_bits() } }
 
 /// Plain number without float noise (0.0035000000000000005 -> 0.0035).
 fn num(x: f64) -> String { format!("{}", (x * 1e8).round() / 1e8) }
@@ -75,7 +76,7 @@ impl Scan {
 
     /// One complete taker print (fills of one order merged).
     pub fn print(&mut self, ex: Exchange, market: Market, buy: bool, ts: i64, qty: f64, px: f64) {
-        if !(qty > 0.0) { return; }
+        if !(qty.is_finite() && qty > 0.0 && px.is_finite() && px > 0.0) { return; }
         let q = self.prints.entry((ex, market, buy)).or_default();
         q.push_back((ts, qty, px));
         // ponytail: a busy venue's window shrinks to its last MAX_PRINTS prints (~5 min of BTC on
@@ -85,7 +86,7 @@ impl Scan {
 
     /// One raw fill against a resting level; `shown` is that level's size in our book right now.
     pub fn fill(&mut self, ex: Exchange, market: Market, buy: bool, ts: i64, px: f64, qty: f64, shown: f64) {
-        if !(shown > 0.0) { return; }
+        if !(shown.is_finite() && shown > 0.0 && qty.is_finite() && qty > 0.0 && px.is_finite() && px > 0.0) { return; }
         // a buy aggressor lifts a resting ask
         let i = self.ice.entry((ex, market, !buy, px_key(px))).or_insert_with(|| Ice { px, first: ts, ..Default::default() });
         i.traded += qty;
@@ -217,5 +218,18 @@ mod tests {
         // fills against a level our book no longer shows do not count
         s.fill(Exchange::Bybit, Market::Perp, true, 8_000, 102.0, 50.0, 0.0);
         assert_eq!(s.icebergs(8_000, |_, _, _, _| true).len(), 1);
+    }
+
+    #[test]
+    fn cheap_prices_keep_distinct_icebergs() {
+        let mut s = Scan::default();
+        // both prices scale to 0 in an i64 key at 1e8
+        for i in 0..6 { s.fill(Exchange::Mexc, Market::Perp, true, i * 1_000, 1e-9, 2.0, 2.0); }
+        for i in 0..6 { s.fill(Exchange::Mexc, Market::Perp, true, i * 1_000, 2e-9, 2.0, 2.0); }
+        assert_eq!(s.icebergs(7_000, |_, _, _, _| true).len(), 2);
+        // non-finite input is ignored
+        s.fill(Exchange::Mexc, Market::Perp, true, 0, f64::NAN, 1.0, 1.0);
+        s.print(Exchange::Mexc, Market::Perp, true, 0, 1.0, f64::NAN);
+        assert_eq!(s.icebergs(7_000, |_, _, _, _| true).len(), 2);
     }
 }

@@ -184,10 +184,12 @@ async fn option_feed(e: Emit, family: String, base: String) {
         let mut args = vec![json!({ "channel": "opt-summary", "instFamily": family }),
                             json!({ "channel": "option-trades", "instType": "OPTION", "instFamily": family }),
                             arg("index-tickers", &family)];
-        let mut mult = 0.01;
+        let mut mults: HashMap<String, f64> = HashMap::new();
         for o in list.as_array().into_iter().flatten() {
             let id = o["instId"].as_str().unwrap_or("");
-            mult = num(&o["ctVal"]) * num(&o["ctMult"]);
+            // ctVal/ctMult are per instrument: one shared multiplier mis-sizes every strike but the last
+            let m = num(&o["ctVal"]) * num(&o["ctMult"]);
+            if m > 0.0 { mults.insert(id.to_string(), m); }
             e.send(id, 0, Event::OptionInfo { underlying: base.clone(), expiry_ms: ms(&o["expTime"]), strike: num(&o["stk"]), call: o["optType"] == "C" });
             args.extend([arg("mark-price", id), arg("tickers", id)]);
         }
@@ -195,18 +197,20 @@ async fn option_feed(e: Emit, family: String, base: String) {
         for c in args.chunks(300) { sp = sp.sub(json!({ "op": "subscribe", "args": c }).to_string()); }
         let (e2, mut idx, mut fwd) = (e.clone(), f64::NAN, HashMap::new());
         // ponytail: chain is re-listed by restarting every 6h; strikes listed in between stream only after that
-        let _ = tokio::time::timeout(Duration::from_secs(6 * 3600), ws::run(sp, move |f| on_option(&e2, mult, &mut idx, &mut fwd, f))).await;
+        let _ = tokio::time::timeout(Duration::from_secs(6 * 3600), ws::run(sp, move |f| on_option(&e2, &mults, &mut idx, &mut fwd, f))).await;
     }
 }
 
 /// `fwd`: last Forward sent per symbol, so it is only emitted on change
-fn on_option(e: &Emit, mult: f64, idx: &mut f64, fwd: &mut HashMap<String, f64>, f: Frame) {
+fn on_option(e: &Emit, mults: &HashMap<String, f64>, idx: &mut f64, fwd: &mut HashMap<String, f64>, f: Frame) {
     let Frame::Text(t) = f else { return };
     let Ok(v) = serde_json::from_str::<Value>(t) else { return };
     if v["event"] == "error" { eprintln!("[okx option] {t}"); }
     let ch = v["arg"]["channel"].as_str().unwrap_or("");
     for d in v["data"].as_array().into_iter().flatten() {
         let (sym, ts) = (d["instId"].as_str().unwrap_or(""), ms(&d["ts"]));
+        // every subscribed instrument is in the map; 1.0 keeps a stray message visible
+        let mult = mults.get(sym).copied().unwrap_or(1.0);
         match ch {
             "index-tickers" => *idx = num(&d["idxPx"]),
             "opt-summary" => {
@@ -381,4 +385,35 @@ fn series(it: impl Iterator<Item = (i64, f64)>) -> Vec<(i64, f64)> {
     v.sort_by_key(|x| x.0);
     v.dedup_by_key(|x| x.0);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Emit, Event, Exchange, Market};
+
+    #[test]
+    fn pages_are_contiguous_windows() {
+        assert_eq!(pages(0, 250, 100, 3), vec![(0, 200)]);
+        assert_eq!(pages(0, 350, 100, 3), vec![(0, 200), (300, 350)]);
+    }
+
+    #[test]
+    fn books_snapshot_then_sequence_gap_resubscribes() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gap_tx, mut gap_rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Okx, market: Market::Spot, tx };
+        let mut st = St::default();
+        let snap = r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[
+            {"ts":"1700000000000","bids":[["100","1","0","2"]],"asks":[["101","2","0","3"]],"seqId":10}]}"#;
+        on_msg(&e, "BTC-USDT", 1.0, &mut st, &gap_tx, Frame::Text(snap));
+        let evs: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).map(|m| m.ev).collect();
+        assert!(matches!(&evs[0], Event::Book { snapshot: true, .. }), "a snapshot replaces the book");
+        assert!(matches!(&evs[1], Event::Counts { snapshot: true, .. }));
+        // prevSeqId does not continue the session: the book is torn down for a fresh snapshot
+        let gap = r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[
+            {"ts":"1700000000001","bids":[],"asks":[],"prevSeqId":11,"seqId":12}]}"#;
+        on_msg(&e, "BTC-USDT", 1.0, &mut st, &gap_tx, Frame::Text(gap));
+        assert!(gap_rx.try_recv().is_ok(), "a seqId gap must trigger a resubscribe");
+    }
 }

@@ -1,5 +1,5 @@
 //! Order book (cross-venue USD or one venue) and the trade tape.
-use super::{fmt_dp, fmt_px, kit, l, step_dp, t, theme, theme::*};
+use super::{fmt_dp, kit, l, t, theme, theme::*};
 use eframe::egui::{self, pos2, vec2, Align2, Rect, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -16,8 +16,54 @@ const RATIO_H: f32 = 36.0;
 const GROUPS: [f64; 4] = [1.0, 10.0, 100.0, 1000.0];
 
 /// Finest grouping for a price: 10^(digits before the point - 6), so BTC ~83,000 starts at 0.1,
-/// ETH ~2,500 at 0.01, HYPE ~80 at 0.0001.
+/// ETH ~2,500 at 0.01, HYPE ~80 at 0.0001. Used only until the instrument tick is known.
 fn base_step(mid: f64) -> f64 { 10f64.powi(mid.max(1e-12).log10().floor() as i32 - 5) }
+
+/// Decimals of a positive tick or step. Enough to show one step, capped so a tiny step stays readable.
+pub fn grid_dp(step: f64) -> usize {
+    if !(step.is_finite() && step > 0.0) { return 0; }
+    // the same exact-decimal rule as the order ticket: 0.0025 needs 4, 2.5 only 1
+    super::step_dp(step)
+}
+
+fn blank_number(s: &str) -> bool { s.chars().all(|c| matches!(c, '0' | '.' | ',' | '-' | ' ')) }
+
+fn today_px_dp(v: f64) -> usize {
+    let a = v.abs();
+    if a >= 10_000.0 { 1 } else if a >= 100.0 { 2 } else if a >= 1.0 { 4 } else { 6 }
+}
+
+fn show_digits(v: f64, d: usize) -> String {
+    let d = d.min(16);
+    let mut s = fmt_dp(v, d);
+    if v > 0.0 && blank_number(&s) {
+        let need = grid_dp(v).saturating_add(1).max(d + 1).min(16);
+        s = fmt_dp(v, need);
+    }
+    s
+}
+
+/// A book price. With a tick, use that tick's decimals (the order ticket's rule). Without one, keep
+/// today's price decimals. A positive price is never printed as `0` or as only zeros.
+pub fn book_px(v: f64, tick: Option<f64>) -> String {
+    let d = tick.filter(|t| t.is_finite() && *t > 0.0).map(grid_dp).unwrap_or_else(|| today_px_dp(v));
+    show_digits(v, d)
+}
+
+/// A base size. With a step, use that step's decimals. Without one, keep today's 3-significant-digit
+/// size (at most 4 decimals). A positive size is never printed as `0` or as only zeros.
+pub fn book_qty(v: f64, step: Option<f64>) -> String {
+    let d = match step.filter(|s| s.is_finite() && *s > 0.0) {
+        Some(s) => grid_dp(s),
+        None => if v > 0.0 { (3.0 - v.log10().floor()).clamp(0.0, 4.0) as usize } else { 2 },
+    };
+    show_digits(v, d)
+}
+
+/// Finest price bin: the instrument tick when it is known, otherwise the magnitude step.
+fn finest_bin(mid: f64, tick: Option<f64>) -> f64 {
+    tick.filter(|t| t.is_finite() && *t > 0.0).unwrap_or_else(|| base_step(mid))
+}
 
 /// `quote`: sizes in quote currency (size x price) instead of base. The choices (page, venue,
 /// grouping, units, tape filter) persist in settings.json; the rest is runtime state.
@@ -73,24 +119,26 @@ fn group(levels: impl Iterator<Item = (f64, f64)>, bin: f64, up: bool, ex: Excha
 }
 
 impl BookView {
-    pub fn show(&mut self, ui: &mut Ui, a: &Agg, market: Market, scope: &HashSet<Exchange>, base: &str) {
+    pub fn show(&mut self, ui: &mut Ui, a: &Agg, market: Market, scope: &HashSet<Exchange>, base: &str, tick: Option<f64>, step: Option<f64>) {
+        // a persisted or edited index past the list is clamped, never indexed blind
+        self.min_usd = self.min_usd.min(MIN_USD.len() - 1);
         let market = if market == Market::Margin { Market::Spot } else { market };
         // a side panel shrinks to its content's width; hold the width the user gave it
         ui.set_min_width(ui.available_width());
         let mid = match self.src { None => a.mid(market), Some(e) => a.venues.get(&(e, market)).and_then(|v| v.mid()) };
         if self.tabs(ui) { return; }
-        self.controls(ui, a, market, base, mid);
+        self.controls(ui, a, market, base, mid, tick);
         if self.trades {
             let r = ui.available_rect_before_wrap();
             ui.allocate_rect(r, Sense::hover());
-            return self.tape(ui, r, a, market, scope, false);
+            return self.tape(ui, r, a, market, scope, false, tick, step);
         }
 
         let Some(mid) = mid else {
             ui.label(t("chart.loading"));
             return;
         };
-        let base_bin = base_step(mid);
+        let base_bin = finest_bin(mid, tick);
         let bin = base_bin * GROUPS[self.group.min(GROUPS.len() - 1)];
         // last move of the mid colors the mid row
         if (mid - self.last_mid.0).abs() > bin * 1e-6 { self.last_mid = (mid, mid >= self.last_mid.0); }
@@ -100,7 +148,7 @@ impl BookView {
         // depth on top, the (filterable) tape under it unless Settings hides it: then the book fills the column
         let split = if self.show_tape { (full.top() + full.height() * 0.62).round() } else { full.bottom() };
         let rect = Rect::from_min_max(full.min, pos2(full.right(), split));
-        if self.show_tape { self.tape(ui, Rect::from_min_max(pos2(full.left(), split), full.max), a, market, scope, true); }
+        if self.show_tape { self.tape(ui, Rect::from_min_max(pos2(full.left(), split), full.max), a, market, scope, true, tick, step); }
         let painter = ui.painter_at(rect.expand2(vec2(2.0, 0.0)));
         // rows stretch to fill the column: header, mid line and ratio bar are fixed, the rest is levels
         let fixed = HEAD + MID_H + RATIO_H;
@@ -153,7 +201,6 @@ impl BookView {
         // one decimal count per column, so sizes line up instead of switching precision row to row
         let lmax = bids.iter().chain(&asks).map(size).fold(0.0, f64::max);
         let (fs, ft) = (col_fmt(lmax, quote), col_fmt(max, quote));
-        let dp = step_dp(bin);
         let (bar_l, bar_r) = (rect.left() - 2.0, x_tot + 2.0);
         let flash = &self.flash;
         // L3 overlay: the individual orders of the venues that have an order-by-order feed (Lighter
@@ -269,15 +316,17 @@ impl BookView {
                 }
             }
             let cy = r.center().y;
-            let pr = painter.text(pos2(x_px, cy), Align2::LEFT_CENTER, fmt_dp(l.px, dp), mono_m(12.0), col);
+            let pr = painter.text(pos2(x_px, cy), Align2::LEFT_CENTER, book_px(l.px, tick), mono_m(12.0), col);
             let ice = ices.get(&(is_ask, (l.px / bin).round() as i64));
             if ice.is_some() {
                 let tag = Rect::from_min_size(pos2(pr.right() + 5.0, cy - 6.5), vec2(24.0, 13.0));
                 painter.rect_filled(tag, 3, col.gamma_multiply(0.85));
                 painter.text(tag.center(), Align2::CENTER_CENTER, "ICE", prop_s(9.0), egui::Color32::WHITE);
             }
-            painter.text(pos2(x_size, cy), Align2::RIGHT_CENTER, fs(size(l)), mono(12.0), fg());
-            painter.text(pos2(x_tot, cy), Align2::RIGHT_CENTER, ft(c), mono(12.0), mu());
+            let sz = if quote { fs(size(l)) } else { book_qty(size(l), step) };
+            let tot = if quote { ft(c) } else { book_qty(c, step) };
+            painter.text(pos2(x_size, cy), Align2::RIGHT_CENTER, sz, mono(12.0), fg());
+            painter.text(pos2(x_tot, cy), Align2::RIGHT_CENTER, tot, mono(12.0), mu());
             // hovering a row: where its size rests across venues, then its L3 orders and L4 events
             // (an order block's tooltip wins)
             if hover.is_some_and(|h| r.contains(h)) && tip.borrow().is_none() {
@@ -330,7 +379,7 @@ impl BookView {
         let (bb, ba) = (bids.first().map(|l| l.px), asks.first().map(|l| l.px));
         let mr = Rect::from_min_size(pos2(rect.left(), my + 4.0), vec2(rect.width(), MID_H - 8.0));
         painter.rect_filled(mr, 5, panel2());
-        let g = painter.layout_no_wrap(fmt_px(mid), mono_s(17.0), if self.last_mid.1 { up() } else { dn() });
+        let g = painter.layout_no_wrap(book_px(mid, tick), mono_s(17.0), if self.last_mid.1 { up() } else { dn() });
         let gy = mr.center().y - g.size().y / 2.0;
         let base_y = gy + g.size().y * 0.78;
         painter.galley(pos2(mr.left() + 8.0, gy), g, fg());
@@ -484,7 +533,7 @@ impl BookView {
 
     /// Filter row of Book and Trades (26 px controls, 6 px apart): source (all venues or one),
     /// price grouping (book only) and size unit.
-    fn controls(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str, mid: Option<f64>) {
+    fn controls(&mut self, ui: &mut Ui, a: &Agg, market: Market, base: &str, mid: Option<f64>, tick: Option<f64>) {
         let sp = ui.spacing().item_spacing.y;
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -493,12 +542,13 @@ impl BookView {
         if seg_fit(&mut c, &mut unit, &[(0, base), (1, "USDT")]) { self.quote = unit == 1; }
         if !self.trades {
             if let Some(mid) = mid {
-                let base_bin = base_step(mid);
+                let base_bin = finest_bin(mid, tick);
                 let bin = base_bin * GROUPS[self.group.min(GROUPS.len() - 1)];
                 let group = &mut self.group;
-                dropdown(&mut c, 56.0, &fmt_dp(bin, step_dp(bin)), mono_m(12.0), None, l("Price grouping"), |ui| {
+                dropdown(&mut c, 72.0, &book_px(bin, Some(bin)), mono_m(12.0), None, l("Price grouping"), |ui| {
                     for (i, g) in GROUPS.iter().enumerate() {
-                        if menu_item(ui, &fmt_dp(base_bin * g, step_dp(base_bin * g)), *group == i, None) { *group = i; }
+                        let step = base_bin * g;
+                        if menu_item(ui, &book_px(step, Some(step)), *group == i, None) { *group = i; }
                     }
                 });
             }
@@ -522,7 +572,7 @@ impl BookView {
     /// prints. Fills of one taker order arrive merged (see `Agg::on`); prints of at least `BIG_USD`
     /// come from the longer `Agg::big` tape, so a whale filter still shows minutes of history.
     /// `rule`: a hairline over it (under the book).
-    fn tape(&mut self, ui: &mut Ui, rect: Rect, a: &Agg, market: Market, scope: &HashSet<Exchange>, rule: bool) {
+    fn tape(&mut self, ui: &mut Ui, rect: Rect, a: &Agg, market: Market, scope: &HashSet<Exchange>, rule: bool, tick: Option<f64>, step: Option<f64>) {
         let painter = ui.painter_at(rect.expand2(vec2(2.0, 0.0)));
         let rect = if rule {
             ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(8.0, 0.0))).hline(rect.left() - 8.0..=rect.right() + 8.0, rect.top() + 0.5, Stroke::new(1.0, line()));
@@ -538,7 +588,7 @@ impl BookView {
             if r.clicked() { self.min_usd = i; }
             x = r.rect.right() + 2.0;
         }
-        let min = MIN_USD[self.min_usd].0;
+        let min = MIN_USD.get(self.min_usd).map_or(0.0, |m| m.0);
         let src = if min >= depth::agg::BIG_USD { &a.big } else { &a.trades };
         // header, then rows of ROW
         let hy = rect.top() + 22.0 + 6.0 + HEAD / 2.0 - 1.0;
@@ -576,8 +626,9 @@ impl BookView {
                 let w = (body.width() + 4.0) * k;
                 painter.rect_filled(Rect::from_min_size(pos2(body.left() - 2.0, y - ROW / 2.0 + 2.0), vec2(w, ROW - 4.0)), 3, col.gamma_multiply(0.12));
             }
-            painter.text(pos2(x_px, y), Align2::LEFT_CENTER, fmt_px(x.px), mono_m(12.0), col);
-            painter.text(pos2(x_size, y), Align2::RIGHT_CENTER, fs(amt(x)), if whale { mono_m(12.0) } else { mono(12.0) }, if whale { fg_strong() } else { fg() });
+            let sz = if quote { fs(amt(x)) } else { book_qty(x.qty, step) };
+            painter.text(pos2(x_px, y), Align2::LEFT_CENTER, book_px(x.px, tick), mono_m(12.0), col);
+            painter.text(pos2(x_size, y), Align2::RIGHT_CENTER, sz, if whale { mono_m(12.0) } else { mono(12.0) }, if whale { fg_strong() } else { fg() });
             painter.text(pos2(x_time, y), Align2::RIGHT_CENTER, super::hms(x.ts), mono(11.5), mu());
             icon(&painter, x.ex, Rect::from_center_size(pos2(rect.right() - 7.0, y), vec2(13.0, 13.0)), false);
         }
@@ -697,6 +748,31 @@ fn col_fmt(max: f64, quote: bool) -> impl Fn(f64) -> String {
 mod tests {
     use super::*;
     use depth::agg::Tick;
+
+    #[test]
+    fn grid_decimals_follow_the_step() {
+        // exact decimals, not powers of ten: 0.0025 needs 4 places, 2.5 only 1
+        assert_eq!([1.0, 0.1, 0.0025, 0.25, 2.5].map(grid_dp), [0, 1, 4, 2, 1]);
+        assert_eq!(grid_dp(0.0), 0);
+        assert_eq!(grid_dp(f64::NAN), 0);
+    }
+
+    #[test]
+    fn book_tick_and_step_show_small_prices() {
+        let tick = 1e-8;
+        let px = book_px(tick * 5.0, Some(tick));
+        assert!(px.contains('5'), "{px}");
+        assert!(!px.chars().all(|c| matches!(c, '0' | '.' | ',')), "{px}");
+        assert_eq!(book_px(83_500.12, Some(0.1)), "83,500.1");
+        let step = 1e-5;
+        let qty = book_qty(step * 4.0, Some(step));
+        assert!(qty.contains('4'), "{qty}");
+        assert!(!qty.chars().all(|c| matches!(c, '0' | '.' | ',')), "{qty}");
+        // unknown tick stays on today's decimals (one place at this magnitude)
+        assert_eq!(book_px(83_500.12, None), "83,500.1");
+        assert_eq!(finest_bin(83_000.0, Some(1e-8)), 1e-8);
+        assert!((finest_bin(83_000.0, None) - 0.1).abs() < 1e-9);
+    }
 
     #[test]
     fn trades_light_the_level_they_ate() {

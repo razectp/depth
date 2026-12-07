@@ -21,8 +21,8 @@ const STALE_MS: i64 = 5_000;
 
 type Book = (Vec<(f64, f64)>, Vec<(f64, f64)>);
 type Shared<T> = Arc<Mutex<T>>;
-/// The engine's Agg, the base it streams, and the last prices of the watched other bases.
-type Feed = (Shared<Agg>, String, Shared<HashMap<String, f64>>);
+/// The engine's Agg, the base and quote it streams, and the last prices of the watched other bases.
+type Feed = (Shared<Agg>, String, String, Shared<HashMap<String, f64>>);
 
 static MARKET: Mutex<Option<Feed>> = Mutex::new(None);
 /// (taker, maker) fractions per venue until the Sim exists
@@ -40,6 +40,9 @@ struct Live {
     /// positions + wallet the tick last pushed per venue
     last: HashMap<Exchange, String>,
     persist: bool,
+    /// events the log refused: kept and retried, and no further demo order change is taken while
+    /// they are not stored (a replay after a restart would otherwise silently miss them)
+    unsaved: Vec<Ev>,
 }
 
 /// The account from a stored log: an empty log starts with a recorded reset to `START_BALANCE`, and
@@ -80,8 +83,8 @@ fn copy(a: &Agg, k: (Exchange, Market)) -> Option<Book> {
 
 /// `symbol`'s book on (ex, market) when it is the one streamed, else None.
 fn book(ex: Exchange, market: Market, symbol: &str) -> Option<Book> {
-    let (agg, base) = MARKET.lock().unwrap().as_ref().map(|(a, b, _)| (a.clone(), b.clone()))?;
-    if symbol != trade::symbol(&base) { return None; }
+    let (agg, base, quote) = MARKET.lock().unwrap().as_ref().map(|(a, b, q, _)| (a.clone(), b.clone(), q.clone()))?;
+    if symbol != trade::quoted(&base, &quote) { return None; }
     let a = agg.lock().unwrap();
     copy(&a, (ex, market))
 }
@@ -89,23 +92,48 @@ fn book(ex: Exchange, market: Market, symbol: &str) -> Option<Book> {
 impl Live {
     fn new(sim: Sim, persist: bool) -> Live {
         let ids = sim.orders.iter().map(|o| (o.id.clone(), (o.ex, o.market))).chain(sim.tpsl.iter().map(|t| (t.id.clone(), (t.ex, Market::Perp)))).collect();
-        Live { sim, ids, tx: HashMap::new(), funding: HashMap::new(), last: HashMap::new(), persist }
+        Live { sim, ids, tx: HashMap::new(), funding: HashMap::new(), last: HashMap::new(), persist, unsaved: vec![] }
     }
 
     /// Store what the Sim calls since the last commit recorded, then push it to the venues' streams.
+    /// A refused append keeps its events in `unsaved` (retried on the next commit) instead of
+    /// dropping them: the log, not memory, is what a restart replays.
+    /// ponytail: no fsync, so a crash before the retry still loses the unsaved batch; new orders
+    /// stay refused meanwhile, so the divergence cannot grow while the disk is broken.
     fn commit(&mut self) -> Vec<Ev> {
+        self.flush();
         let evs = std::mem::take(&mut self.sim.pending);
         if evs.is_empty() { return evs; }
         if self.persist {
             let rows: Vec<DemoRow> = evs.iter().map(Ev::row).collect();
             let n = db::demo_append(&rows);
-            if n < rows.len() { crate::sys::append_log("trade.log", &format!("demo: stored {n} of {} events\n", rows.len())); }
+            if n < rows.len() {
+                self.unsaved.extend(evs.iter().cloned());
+                let msg = format!("demo: stored {n} of {} events; keeping them for retry, orders paused\n", rows.len());
+                crate::sys::append_log("trade.log", &msg);
+                eprintln!("{}", msg.trim_end());
+            }
         }
         let venues: Vec<Exchange> = self.tx.keys().copied().collect();
         for (ex, ev) in pushes(&self.sim, &mut self.ids, &venues, &evs) {
             if let Some((_, tx)) = self.tx.get(&ex) { let _ = tx.send((ex, ev)); }
         }
         evs
+    }
+
+    /// Retry the events a failed append kept. `demo_append` skips rows already stored, so a batch
+    /// is only ever cleared once all of it is in (a single transaction: all or nothing).
+    fn flush(&mut self) {
+        if !self.persist || self.unsaved.is_empty() { return; }
+        let rows: Vec<DemoRow> = self.unsaved.iter().map(Ev::row).collect();
+        if db::demo_append(&rows) >= rows.len() { self.unsaved.clear(); }
+    }
+
+    /// Refuses a new order change while earlier events are not in the log: the account in memory
+    /// is ahead of what a restart would replay, so changing it more would deepen the divergence.
+    fn ready(&self) -> Result<()> {
+        if !self.persist || self.unsaved.is_empty() { return Ok(()); }
+        bail!("demo account not saved ({} events pending): fix the disk / database, then retry", self.unsaved.len())
     }
 
     /// (venue, market) feeds the Sim needs for `symbol`: orders, TP/SL, positions (marks), coins.
@@ -235,8 +263,8 @@ fn pushes(sim: &Sim, ids: &mut HashMap<String, (Exchange, Market)>, venues: &[Ex
 // ---------------------------------------------------------------- engine hooks
 
 /// The engine's market data (called on every `Engine::start`).
-pub fn set_market(agg: Shared<Agg>, base: &str, watched: Shared<HashMap<String, f64>>) {
-    *MARKET.lock().unwrap() = Some((agg, base.to_uppercase(), watched));
+pub fn set_market(agg: Shared<Agg>, base: &str, quote: &str, watched: Shared<HashMap<String, f64>>) {
+    *MARKET.lock().unwrap() = Some((agg, base.to_uppercase(), quote.to_uppercase(), watched));
 }
 
 /// The user's fees (percent per venue, as Settings stores them).
@@ -250,8 +278,8 @@ pub fn set_fees(pct: &BTreeMap<String, (f64, f64)>) {
 
 /// One pump batch (after the Agg applied it): the Sim's venues on the base on screen.
 pub fn on_batch(msgs: &[Msg]) {
-    let Some((agg, base)) = MARKET.lock().unwrap().as_ref().map(|(a, b, _)| (a.clone(), b.clone())) else { return };
-    let symbol = trade::symbol(&base);
+    let Some((agg, base, quote)) = MARKET.lock().unwrap().as_ref().map(|(a, b, q, _)| (a.clone(), b.clone(), q.clone())) else { return };
+    let symbol = trade::quoted(&base, &quote);
     let want = live().watching(&symbol);
     if want.is_empty() { return; }
     let books: HashMap<(Exchange, Market), Book> = { let a = agg.lock().unwrap(); want.iter().filter_map(|k| Some((*k, copy(&a, *k)?))).collect() };
@@ -278,11 +306,14 @@ pub fn bases() -> Vec<String> {
     v
 }
 
-/// Start over with `balance` USDT (recorded: the log keeps what came before).
+/// Start over with `balance` USDT (recorded: the log keeps what came before). Refused, visibly,
+/// while earlier events are not stored (they would be lost by the reset).
 pub fn reset(balance: f64) {
     let mut l = live();
-    l.sim.reset(balance, now_ms());
-    l.commit();
+    match l.ready() {
+        Ok(()) => { l.sim.reset(balance, now_ms()); l.commit(); }
+        Err(e) => eprintln!("demo reset refused: {e:#}"),
+    }
 }
 
 struct Reg(Exchange, u64);
@@ -304,7 +335,7 @@ pub async fn stream(ex: Exchange, tx: AccTx) {
     let mut t = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         t.tick().await;
-        let (base, watched) = match MARKET.lock().unwrap().as_ref() { Some((_, b, w)) => (b.clone(), w.lock().unwrap().clone()), None => Default::default() };
+        let (base, watched) = match MARKET.lock().unwrap().as_ref() { Some((_, b, _, w)) => (b.clone(), w.lock().unwrap().clone()), None => Default::default() };
         live().tick(ex, &base, &watched, now_ms());
     }
 }
@@ -315,6 +346,7 @@ pub async fn stream(ex: Exchange, tx: AccTx) {
 pub fn place(ex: Exchange, market: Market, req: &OrderReq, r: &Rules, ref_px: f64) -> Result<String> {
     let b = book(ex, market, &req.symbol);
     let mut l = live();
+    l.ready()?;
     let id = l.sim.place(ex, market, req, r, ref_px, levels(b.as_ref()), now_ms());
     l.commit();
     id
@@ -323,6 +355,7 @@ pub fn place(ex: Exchange, market: Market, req: &OrderReq, r: &Rules, ref_px: f6
 /// Cancel an order or a TP/SL by id.
 pub fn cancel(id: &str) -> Result<()> {
     let mut l = live();
+    l.ready()?;
     let r = l.sim.cancel(id, now_ms());
     l.commit();
     r
@@ -332,6 +365,7 @@ pub fn cancel(id: &str) -> Result<()> {
 pub fn amend(o: &OpenOrder, market: Market, price: f64, qty: f64, r: &Rules) -> Result<()> {
     let b = book(o.ex, market, &o.symbol);
     let mut l = live();
+    l.ready()?;
     let res = l.sim.amend(&o.id, price, qty, r, levels(b.as_ref()), now_ms());
     l.commit();
     res
@@ -347,6 +381,7 @@ pub fn max_leverage() -> f64 { MAX_LEV }
 
 pub fn set_leverage(ex: Exchange, symbol: &str, lev: f64) -> Result<()> {
     let mut l = live();
+    l.ready()?;
     let r = l.sim.set_leverage(ex, symbol, lev, now_ms());
     l.commit();
     r
@@ -389,6 +424,7 @@ pub async fn set_tpsl(ex: Exchange, symbol: &str, pos: Side, tp: Option<f64>, sl
         Some(TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(px?, r.tick, false).parse().ok()?, qty: None, trigger })
     }).collect();
     let mut l = live();
+    l.ready()?;
     let res = new.into_iter().try_for_each(|t| l.sim.set_tpsl(t, now_ms()));
     l.commit();
     res
@@ -397,6 +433,7 @@ pub async fn set_tpsl(ex: Exchange, symbol: &str, pos: Side, tp: Option<f64>, sl
 /// Remove the whole-position TP and/or SL; partial levels stay.
 pub fn clear_tpsl(ex: Exchange, symbol: &str, pos: Side, tp: bool, sl: bool) -> Result<()> {
     let mut l = live();
+    l.ready()?;
     let ids: Vec<String> = l.sim.tpsl.iter().filter(|t| t.ex == ex && t.symbol == symbol && t.pos == pos && t.qty.is_none() && if t.take_profit { tp } else { sl }).map(|t| t.id.clone()).collect();
     let res = ids.iter().try_for_each(|id| l.sim.cancel(id, now_ms()));
     l.commit();
@@ -411,6 +448,7 @@ pub async fn add_partial(ex: Exchange, symbol: &str, pos: Side, take_profit: boo
     let t = TpSl { id: trade::uuid_v4(), ex, symbol: symbol.into(), pos, take_profit, trigger_px: trade::fmt_step(trigger_px, r.tick, false).parse()?, qty: Some(q), trigger };
     let id = t.id.clone();
     let mut l = live();
+    l.ready()?;
     let res = l.sim.set_tpsl(t, now_ms());
     l.commit();
     res.map(|_| id)
@@ -531,6 +569,20 @@ mod tests {
         assert!(l.sim.pos.is_empty() && l.sim.cash >= 0.0);
         let p = drain(&mut rx);
         assert!(p.iter().any(|x| x.starts_with("Liquidated")) && p.contains(&"Position Buy 0".to_string()), "{p:?}");
+    }
+
+    #[test]
+    fn unsaved_log_events_pause_orders() {
+        // a live account whose log is written: events the store refused block further changes
+        let mut l = Live::new(load("a", &[], 0, 1), true);
+        l.sim.record(1, EvKind::Leverage { ex: BY, symbol: "BTCUSDT".into(), lev: 2.0 });
+        l.unsaved.extend(std::mem::take(&mut l.sim.pending));
+        assert!(!l.unsaved.is_empty());
+        assert!(l.ready().is_err());
+        // an account with no database (tests, demo without a file) is not held back
+        let mut t = Live::new(load("a", &[], 0, 1), false);
+        t.unsaved.extend(std::mem::take(&mut t.sim.pending));
+        assert!(!t.unsaved.is_empty() && t.ready().is_ok());
     }
 
     #[test]

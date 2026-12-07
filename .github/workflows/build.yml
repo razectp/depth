@@ -7,10 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# creating a release and attaching the builds needs write access (the default token is read-only)
+# least privilege: build and firmware only read the repo; the release job asks for write
 permissions:
-  contents: write
+  contents: read
 
+# ponytail: third-party pins stay moving tags (actions @v4/@v2, ghcr.io/qmk/qmk_cli) and qmk_firmware
+# clones master: pin them to SHAs / a digest / a QMK tag once those can be verified against the network.
 jobs:
   # One job per OS: the egui app (ui/src/main.rs) on macOS, Windows and Linux
   build:
@@ -29,7 +31,7 @@ jobs:
           # the macOS bundle's build number is the commit count
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -43,7 +45,7 @@ jobs:
 
       - name: Test
         # unit tests only: they need no network (exchanges block some runner regions); once per OS
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --locked
 
       - name: Bundle (macOS)
         if: matrix.name == 'macos'
@@ -55,7 +57,7 @@ jobs:
         if: matrix.name == 'windows'
         shell: pwsh
         run: |
-          cargo build --release -p t1-ui --bin depth
+          cargo build --release --locked -p t1-ui --bin depth
           New-Item -ItemType Directory -Force dist/Depth | Out-Null
           Copy-Item target/release/depth.exe dist/Depth/Depth.exe
           Compress-Archive -Path dist/Depth -DestinationPath dist/${{ matrix.asset }}
@@ -63,7 +65,7 @@ jobs:
       - name: Build (Linux)
         if: matrix.name == 'linux'
         run: |
-          cargo build --release -p t1-ui --bin depth
+          cargo build --release --locked -p t1-ui --bin depth
           mkdir -p dist/Depth && cp target/release/depth dist/Depth/depth
           tar -C dist -czf dist/${{ matrix.asset }} Depth
 
@@ -83,6 +85,7 @@ jobs:
 
       - name: Build (Keychron Q6 ANSI knob)
         run: |
+          # ponytail: master; no pinned QMK tag is referenced in the repo yet, pin one here when it is
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/qmk/qmk_firmware /qmk
           cp -r hardware/keyboard/qmk/users/depth /qmk/users/depth
           mkdir -p /qmk/keyboards/keychron/q6/ansi_encoder/keymaps/depth
@@ -99,11 +102,20 @@ jobs:
     needs: [build, firmware]
     if: always() && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # creating a release and attaching the builds needs write access (the workflow default is read-only)
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      # every file in dist/ is listed (also the firmware .bin); an empty dist after a failed build stays empty
+      - name: Checksums
+        run: |
+          cd dist
+          if [ -n "$(ls -A)" ]; then sha256sum * > SHA256SUMS; fi
 
       # releases are immutable once published: build the release as a draft (a draft written beforehand with
       # the notes is reused, this table goes underneath), attach the files, then publish it
@@ -122,6 +134,8 @@ jobs:
 
             macOS builds are ad-hoc signed: on first launch, right-click the app and choose Open.
             Windows builds are unsigned: SmartScreen asks once.
+            Every file's SHA-256 is in `SHA256SUMS` (`sha256sum -c SHA256SUMS`); Linux builds are unsigned too.
+            Signing and notarization need certificates the project does not have.
 
       # only a complete release is published; after a failed build it stays a draft to look at
       - name: Publish

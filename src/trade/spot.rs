@@ -5,7 +5,7 @@
 //! `Effect`: Bybit unified spot with `isLeverage`, Binance cross margin (`/sapi/v1/margin`, Portfolio
 //! Margin `/papi/v1/margin`) with `sideEffectType`.
 //! ponytail: Bybit and Binance only; the other venues' spot order entry goes behind these functions.
-use super::{binance_at, bybit, fmt_step, n, side_str, testnet, Keys, Kind, OpenOrder, Rules, Tif};
+use super::{binance_at, bybit, fmt_step, n, opt_px, side_str, testnet, Keys, Kind, OpenOrder, Rules, Tif};
 use crate::{ws, Exchange, Side};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -74,14 +74,40 @@ pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
 }
 
 /// Size and price strings on the venue grid; refuses sizes under the minimum size or order value.
+/// The price is only put on the grid: a caller that sends an order uses `checked_side`, which also
+/// rounds it to that order's passive side (this one has no side to know it).
 pub fn checked(kind: Kind, qty: f64, r: &Rules, ref_px: f64) -> Result<(String, Option<String>)> {
-    if !(r.step > 0.0 && r.tick > 0.0) { bail!("no trading rules"); }
+    checked_at(kind, qty, r, ref_px, None)
+}
+
+/// `checked` for an order of known side: its limit price goes to the passive side of the tick
+/// (a buy never pays above it, a sell never takes below it).
+pub fn checked_side(kind: Kind, qty: f64, r: &Rules, ref_px: f64, side: Side) -> Result<(String, Option<String>)> {
+    checked_at(kind, qty, r, ref_px, Some(side))
+}
+
+fn checked_at(kind: Kind, qty: f64, r: &Rules, ref_px: f64, side: Option<Side>) -> Result<(String, Option<String>)> {
+    if !(r.tick.is_finite() && r.tick > 0.0 && r.step.is_finite() && r.step > 0.0 && r.min_qty.is_finite() && r.min_notional.is_finite()) { bail!("invalid trading rules"); }
+    if !(qty.is_finite() && qty > 0.0) { bail!("invalid size {qty}"); }
     let q = fmt_step(qty, r.step, true);
     let qf: f64 = q.parse()?;
     if qf <= 0.0 || qf < r.min_qty { bail!("size {qf} below minimum {}", r.min_qty); }
-    let px = match kind { Kind::Limit { price, .. } => Some(fmt_step(price, r.tick, false)), Kind::Market => None, _ => bail!("spot takes limit and market orders only") };
-    let value = qf * px.as_deref().and_then(|p| p.parse().ok()).unwrap_or(ref_px);
-    if r.min_notional > 0.0 && value < r.min_notional { bail!("order value {value:.2} below minimum {}", r.min_notional); }
+    let px = match kind {
+        Kind::Limit { price, .. } => {
+            if !(price.is_finite() && price > 0.0) { bail!("invalid price {price}"); }
+            let p = match side { Some(s) => opt_px(price, r.tick, s), None => fmt_step(price, r.tick, false) };
+            if !p.parse::<f64>().is_ok_and(|x| x > 0.0) { bail!("price {price} is below one tick {}", r.tick); }
+            Some(p)
+        }
+        Kind::Market => None,
+        _ => bail!("spot takes limit and market orders only"),
+    };
+    if r.min_notional > 0.0 {
+        let mark = px.as_deref().and_then(|p| p.parse::<f64>().ok()).unwrap_or(ref_px);
+        if !(mark.is_finite() && mark > 0.0) { bail!("no reference price for the minimum order value"); }
+        let value = qf * mark;
+        if value < r.min_notional { bail!("order value {value:.2} below minimum {}", r.min_notional); }
+    }
     Ok((q, px))
 }
 
@@ -124,14 +150,17 @@ pub async fn place(ex: Exchange, k: &Keys, symbol: &str, side: Side, kind: Kind,
         if margin.is_some() { bail!("demo: margin loans are not simulated"); }
         return crate::demo::place(ex, crate::Market::Spot, &super::OrderReq { symbol: symbol.into(), pos: side, close: false, kind, qty, client_id: None, attach: None }, r, ref_px);
     }
-    let (q, px) = checked(kind, qty, r, ref_px)?;
+    let (q, px) = checked_side(kind, qty, r, ref_px, side)?;
     match ex {
         Exchange::Bybit => {
-            let id = bybit(k, false, "/v5/order/create", bybit_body(symbol, side, kind, &q, px.as_deref(), margin == Some(Effect::Borrow))).await?["orderId"].as_str().unwrap_or_default().to_string();
-            // ponytail: Bybit has no repay-on-fill flag; repays the liability once from what is free right
-            // after placing (a market order has filled by then, a resting limit has not)
+            let v = bybit(k, false, "/v5/order/create", bybit_body(symbol, side, kind, &q, px.as_deref(), margin.is_some())).await?;
+            let id = v["orderId"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() { bail!("bybit spot: no order id in the answer: HTTP 2xx: {v}"); }
+            // Bybit has no repay-on-fill flag: the order's own outcome is awaited, then the
+            // liability is repaid from what is free. Both margin sides send isLeverage=1 (V5 docs:
+            // 0 = spot, 1 = margin trading) so a borrowed-coin sell is not refused for free balance.
             if margin == Some(Effect::Repay) {
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                if !wait_filled(k, symbol, &id).await { return Err(anyhow!("order {id} placed but not filled: repay skipped")); }
                 let coin = if side == Side::Buy { symbol.strip_suffix("USDT").unwrap_or(symbol) } else { "USDT" };
                 bybit(k, false, "/v5/account/quick-repayment", json!({"coin": coin})).await.map_err(|e| anyhow!("order {id} placed, repay failed: {e:#}"))?;
             }
@@ -143,10 +172,26 @@ pub async fn place(ex: Exchange, k: &Keys, symbol: &str, side: Side, kind: Kind,
                 None => (binance_spot(), "/api/v3/order".to_string()),
                 Some(e) => { p.push(("sideEffectType", effect_str(e).into())); let (h, pre) = binance_margin(k).await?; (h, format!("{pre}/order")) }
             };
-            Ok(binance_at(k, host, reqwest::Method::POST, &path, &p).await?["orderId"].to_string())
+            let v = binance_at(k, host, reqwest::Method::POST, &path, &p).await?;
+            super::order_id(&v, "orderId")
         }
         _ => bail!("{ex:?}: spot trading not supported yet"),
     }
+}
+
+/// Poll one Bybit spot order until it fills (true) or ends unfilled / the ~5 s wait runs out
+/// (false). Repaying before the order produced its proceeds would repay from the wrong balance.
+async fn wait_filled(k: &Keys, symbol: &str, id: &str) -> bool {
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let v = bybit(k, true, "/v5/order/realtime", json!({"category": "spot", "symbol": symbol, "orderId": id})).await;
+        match v.ok().and_then(|v| v["list"][0]["orderStatus"].as_str().map(String::from)).as_deref() {
+            Some("Filled") => return true,
+            Some("Cancelled" | "Rejected" | "PartiallyFilledCancelled" | "Deactivated") => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub async fn cancel(ex: Exchange, k: &Keys, symbol: &str, id: &str, margin: bool) -> Result<()> {
@@ -173,7 +218,7 @@ fn cancel_replace_params(o: &OpenOrder, px: &str, qty: &str) -> Vec<(&'static st
 
 /// cancelReplace reply -> new order id. -2021 under STOP_ON_FAILURE: the cancel went through, the new order did not.
 fn cancel_replace_outcome(ok: bool, v: &Value) -> Result<String> {
-    if ok { return Ok(v["newOrderResponse"]["orderId"].to_string()); }
+    if ok { return super::order_id(&v["newOrderResponse"], "orderId"); }
     let d = &v["data"];
     if v["code"] == -2021 && d["cancelResult"] == "SUCCESS" {
         let r = &d["newOrderResponse"];
@@ -201,7 +246,9 @@ pub async fn binance_cancel_replace(k: &Keys, o: &OpenOrder, px: &str, qty: &str
     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let body = r.text().await?;
     ws::note_limit(&url, st.as_u16(), retry_after, &body);
-    cancel_replace_outcome(st.is_success(), &serde_json::from_str(&body).unwrap_or(Value::Null))
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if st.is_success() && v.is_null() { bail!("binance cancelReplace: HTTP {} with an unreadable answer: {}", st.as_u16(), super::snippet(&body)); }
+    cancel_replace_outcome(st.is_success(), &v)
 }
 
 fn keep_priority_params(o: &OpenOrder, new_total: &str) -> Vec<(&'static str, String)> {
@@ -309,8 +356,19 @@ mod tests {
         let r = Rules { tick: 0.01, step: 0.000001, min_qty: 0.000048, min_notional: 5.0 };
         let (q, px) = checked(Kind::Limit { price: 81_000.004, tif: Tif::Gtc }, 0.0012345678, &r, 81_000.0).unwrap();
         assert_eq!((q.as_str(), px.as_deref()), ("0.001234", Some("81000.00")));
+        // the price goes to the passive side of the order
+        assert_eq!(checked_side(Kind::Limit { price: 81_000.004, tif: Tif::Gtc }, 0.001, &r, 81_000.0, Side::Sell).unwrap().1.as_deref(), Some("81000.01"));
+        assert_eq!(checked_side(Kind::Limit { price: 81_000.006, tif: Tif::Gtc }, 0.001, &r, 81_000.0, Side::Buy).unwrap().1.as_deref(), Some("81000.00"));
         assert!(checked(Kind::Market, 0.00005, &r, 81_000.0).is_err());
         assert!(checked(Kind::Stop { trigger: 1.0, limit: None, by_mark: true }, 1.0, &r, 1.0).is_err());
+        // nothing non-finite or zero reaches the venue: size, price, rules, reference price
+        assert!(checked(Kind::Market, f64::NAN, &r, 81_000.0).is_err());
+        assert!(checked(Kind::Limit { price: f64::NAN, tif: Tif::Gtc }, 1.0, &r, 81_000.0).is_err());
+        assert!(checked(Kind::Limit { price: -1.0, tif: Tif::Gtc }, 1.0, &r, 81_000.0).is_err());
+        assert!(checked(Kind::Market, 1.0, &Rules { tick: 0.0, ..r }, 81_000.0).is_err());
+        assert!(checked(Kind::Market, 1.0, &r, f64::NAN).is_err());
+        // a price that rounds to zero on the grid is refused
+        assert!(checked(Kind::Limit { price: 0.004, tif: Tif::Gtc }, 1.0, &r, 81_000.0).is_err());
         let b = bybit_body("BTCUSDT", Side::Buy, Kind::Market, "0.001", None, false);
         assert_eq!((b["category"].as_str(), b["orderType"].as_str(), b["marketUnit"].as_str()), (Some("spot"), Some("Market"), Some("baseCoin")));
         assert!(b.get("isLeverage").is_none() && bybit_body("BTCUSDT", Side::Buy, Kind::Market, "0.001", None, true)["isLeverage"] == 1);

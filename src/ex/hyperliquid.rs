@@ -147,9 +147,21 @@ pub fn spawn_l3(sub: &Sub, tx: Tx) -> JoinHandle<()> {
     tokio::spawn(ws::run(spec, move |f| {
         let Frame::Text(t) = f else { return };
         let Ok(v) = serde_json::from_str::<Value>(t) else { return };
-        if v["channel"] != "l2Book" { return }
-        diff.emit(&e, &coin, v["data"]["time"].as_i64().unwrap_or(0), &v["data"]["levels"]);
+        l3_on(&v, &mut diff, &e, &coin);
     }))
+}
+
+/// One l2Book message: a (re)subscribe acknowledgement starts a new session. l2Book only sends
+/// full snapshots, so the old session's levels must be dropped instead of diffed against: they
+/// would survive as ghost levels in the UI book.
+fn l3_on(v: &Value, diff: &mut CountDiff, e: &Emit, coin: &str) {
+    if v["channel"] == "subscriptionResponse" && v["data"]["subscription"]["type"] == "l2Book" {
+        *diff = CountDiff::default();
+        return;
+    }
+    if v["channel"] == "l2Book" {
+        diff.emit(e, coin, v["data"]["time"].as_i64().unwrap_or(0), &v["data"]["levels"]);
+    }
 }
 
 /// The same inference from Flowscan's node-fed book (third party, opt-in in Settings): full top
@@ -430,5 +442,28 @@ mod group_tests {
         let mut a = vec![(82396.0, 1.0), (82410.0, 2.0)];
         extend(&mut a, &[(82400.0, 9.0), (82500.0, 5.0), (82600.0, 4.0)], 100.0, false);
         assert_eq!(&a[2..], &[(82500.0, 3.0), (82600.0, 4.0)]);
+    }
+
+    #[test]
+    fn a_resubscribe_starts_a_fresh_count_diff() {
+        use crate::{Emit, Event, Exchange, Market, Msg};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Hyperliquid, market: Market::Perp, tx };
+        let book = serde_json::json!({"channel": "l2Book", "data": {"time": 1, "levels": [
+            [{"px": "100.0", "sz": "1.0", "n": 2}], [{"px": "101.0", "sz": "1.0", "n": 1}]]}});
+        let ack = serde_json::json!({"channel": "subscriptionResponse",
+            "data": {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC"}}});
+        let snapshot = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>| {
+            matches!(rx.try_recv().unwrap().ev, Event::Counts { snapshot: true, .. })
+        };
+        let mut d = CountDiff::default();
+        l3_on(&book, &mut d, &e, "BTC");
+        assert!(snapshot(&mut rx), "the first message is a full snapshot");
+        l3_on(&book, &mut d, &e, "BTC");
+        assert!(!snapshot(&mut rx), "an unchanged book is only a delta");
+        // reconnect: the acknowledgement resets the diff, so the next book replaces the old one
+        l3_on(&ack, &mut d, &e, "BTC");
+        l3_on(&book, &mut d, &e, "BTC");
+        assert!(snapshot(&mut rx), "a new session must not diff against the dead one");
     }
 }

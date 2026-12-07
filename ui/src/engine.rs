@@ -131,6 +131,18 @@ impl Account {
     fn set_leg(&mut self, cid: &str, s: &LegState) {
         for l in self.plans.iter_mut().flat_map(|p| p.legs.iter_mut()).filter(|l| l.client_id == cid) { l.state = s.clone(); }
     }
+
+    /// Keeps the algo list bounded (it is copied whole into the state JSON): every running job,
+    /// the newest finished ones. The oldest finished go first.
+    fn trim_algos(&mut self) {
+        const KEEP: usize = 32;
+        let now = now_ms();
+        // a venue-run TWAP past its end is over even if no push marked it done
+        let finished = |j: &AlgoJob| j.status == "done" || j.cancelled || (j.venue_id.is_some() && j.end_ms < now);
+        let mut extra = self.algos.iter().filter(|j| finished(j)).count().saturating_sub(KEEP);
+        if extra == 0 { return; }
+        self.algos.retain(|j| if finished(j) && extra > 0 { extra -= 1; false } else { true });
+    }
 }
 
 /// The part of a routed order to route again: what failed, once no leg is still sent or unknown.
@@ -459,10 +471,15 @@ impl Account {
 #[derive(Clone, Debug)]
 pub struct FillNote { pub ex: Exchange, pub symbol: String, pub buy: bool, pub qty: f64, pub price: Option<f64> }
 
-/// One USDT perpetual for the symbol picker.
+fn quote_usdt() -> String { "USDT".into() }
+
+/// One linear market for the symbol picker: a base on USDT or USDC, kept as separate rows.
 #[derive(Clone, Debug)]
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct Ticker { pub base: String, pub last: f64, pub chg_pct: f64, pub quote_vol: f64,
+pub struct Ticker { pub base: String,
+    /// Missing on a cache written before USDC rows existed: that row is the USDT market.
+    #[serde(default = "quote_usdt")] pub quote: String,
+    pub last: f64, pub chg_pct: f64, pub quote_vol: f64,
     /// 24h high / low from the first venue listing it; base volume summed across venues
     pub high: f64, pub low: f64, pub base_vol: f64,
     /// the venues listing it, in `all_tickers` order (`Ticker::on` drops the ones switched off)
@@ -548,10 +565,18 @@ fn shift_day(a: &mut Account, ex: Exchange, from: &str, to: &str, coin: &str, am
 pub(crate) fn risk_ctx(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f64, now: i64, off: i64) -> (depth::risk::Ctx, f64) {
     let sym = |p: &&Position| p.symbol == req.symbol;
     let mark = Some(ref_px).filter(|x| *x > 0.0).or_else(|| a.positions.iter().filter(sym).find(|p| p.ex == ex && p.mark > 0.0).map(|p| p.mark));
-    let held_usdt = a.positions.iter().filter(sym).map(|p| p.qty * p.mark).sum();
+    // a position without a mark is unknown value, not zero: NaN makes the check refuse
+    let held_usdt = a.positions.iter().filter(sym).map(|p| if p.qty == 0.0 || p.mark > 0.0 { p.qty * p.mark } else { f64::NAN }).sum();
+    // resting orders of the symbol join the position when they fill (gross, both sides); a
+    // reduce-only order only closes what `held_usdt` already counts, so it is not added twice.
+    // A conditional market order carries price 0: value it at its trigger (or the reference price).
+    let pending_usdt = a.orders.iter().filter(|o| o.symbol == req.symbol && !o.reduce_only).map(|o| {
+        let px = if o.price > 0.0 { o.price } else { o.trigger.unwrap_or(ref_px) };
+        (o.qty - o.filled).max(0.0) * px.max(0.0)
+    }).filter(|x| x.is_finite()).sum();
     let one_way = a.modes.get(&(ex, req.symbol.clone())).copied().flatten() == Some(Mode::OneWay);
     let reduces = if one_way && !req.close { a.positions.iter().filter(sym).filter(|p| p.ex == ex && p.side != req.pos).map(|p| p.qty).sum() } else { 0.0 };
-    (depth::risk::Ctx { mark, fx: 1.0, held_usdt, day_pnl: day_pnl(a, now, off) }, reduces)
+    (depth::risk::Ctx { mark, fx: 1.0, held_usdt, pending_usdt, day_pnl: day_pnl(a, now, off) }, reduces)
 }
 
 /// The engine's risk guard, which every perp order passes (`place_logged`, and the algos before they
@@ -581,15 +606,15 @@ pub(crate) fn check_plan(a: &mut Account, legs: &[depth::route::Leg]) -> Result<
 
 /// The venue's own perp mid for `symbol` while it is the base on screen (`base`) and its book is
 /// fresh; 0 otherwise.
-fn venue_mid(agg: &Arc<Mutex<Agg>>, base: &str, ex: Exchange, symbol: &str) -> f64 {
-    if symbol != trade::symbol(base) { return 0.0; }
+fn venue_mid(agg: &Arc<Mutex<Agg>>, base: &str, quote: &str, ex: Exchange, symbol: &str) -> f64 {
+    if symbol != trade::quoted(base, quote) { return 0.0; }
     let a = agg.lock().unwrap();
     a.venues.get(&(ex, Market::Perp)).filter(|v| now_ms() - v.fresh < 5_000).and_then(|v| v.mid()).unwrap_or(0.0)
 }
 
 /// The venue's best bid and ask of `symbol` when it is the base on screen and its book is fresh.
-fn venue_bbo(agg: &Arc<Mutex<Agg>>, base: &str, ex: Exchange, symbol: &str, spot: bool) -> Option<(f64, f64)> {
-    if symbol != trade::symbol(base) { return None; }
+fn venue_bbo(agg: &Arc<Mutex<Agg>>, base: &str, quote: &str, ex: Exchange, symbol: &str, spot: bool) -> Option<(f64, f64)> {
+    if symbol != trade::quoted(base, quote) { return None; }
     let a = agg.lock().unwrap();
     let v = a.venues.get(&(ex, if spot { Market::Spot } else { Market::Perp })).filter(|v| now_ms() - v.fresh < 5_000)?;
     Some((v.book.best_bid()?.0, v.book.best_ask()?.0))
@@ -756,12 +781,18 @@ pub struct Engine {
     pub agg: Arc<Mutex<Agg>>,
     pub stats: Arc<Mutex<Stats>>,
     pub base: String,
+    /// Quote of the book on screen. USDT, unless a USDC position opened that pair in the main chart.
+    pub quote: String,
     rt: Option<tokio::runtime::Runtime>,
     tx: Option<UnboundedSender<Msg>>,
     started: Vec<Market>,
     tfs: Vec<u32>,
     /// live connector tasks per venue, so one venue can be switched off or on alone
     venue_tasks: HashMap<Exchange, Vec<tokio::task::JoinHandle<()>>>,
+    /// per venue, bumped by `set_venue`: a history task started before a toggle drops its load
+    venue_gen: HashMap<Exchange, Arc<std::sync::atomic::AtomicU64>>,
+    /// USDT/USD feed sender: kept so its cross-rate task outlives the spawn and can restart
+    fx_tx: Option<UnboundedSender<Msg>>,
     /// symbol universe for the picker, by 24h quote volume (kept across base switches)
     pub tickers: Arc<Mutex<Vec<Ticker>>>,
     /// (venue, "BTCUSDT") -> funding, for every listed perp (positions in symbols not on screen)
@@ -818,6 +849,7 @@ pub struct Engine {
 /// Scroll-back pages through the engine's own code (`older_pages`).
 pub struct CellFeed {
     pub base: String,
+    quote: String,
     pub market: Market,
     pub agg: Arc<Mutex<Agg>>,
     venues: Vec<Exchange>,
@@ -830,6 +862,8 @@ pub struct CellFeed {
 impl Drop for CellFeed { fn drop(&mut self) { if let Some(rt) = self.rt.take() { rt.shutdown_background() } } }
 
 impl CellFeed {
+    fn subscription(&self) -> Sub { Sub { market: self.market, base: self.base.clone(), quote: self.quote.clone() } }
+
     /// What the cell says about its data; `a` is this feed's `agg`, locked by the caller. A market whose history has
     /// loaded and that has no bar at all is not listed on Binance.
     pub fn caption(&self, a: &Agg) -> &'static str {
@@ -845,7 +879,7 @@ impl CellFeed {
     /// Scroll-back for this cell, the engine's way (`Engine::ensure_older`).
     pub fn ensure_older(&self, tf: u32, ctx: &eframe::egui::Context) {
         let Some(rt) = self.rt.as_ref() else { return };
-        let sub = Sub { market: self.market, base: self.base.clone(), quote: "USDT".into() };
+        let sub = self.subscription();
         let venues = self.venues.iter().map(|e| (*e, self.market, sub.clone())).collect();
         older_pages(rt, &self.agg, &self.stats, &self.older_done, venues, tf, ctx);
     }
@@ -857,7 +891,7 @@ impl CellFeed {
         self.tfs.push(tf);
         self.stats.lock().unwrap().tf_pending.insert(tf, self.venues.len());
         for &e in &self.venues {
-            let (agg, stats, ctx, sub, m) = (self.agg.clone(), self.stats.clone(), ctx.clone(), Sub { market: self.market, base: self.base.clone(), quote: "USDT".into() }, self.market);
+            let (agg, stats, ctx, sub, m) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.subscription(), self.market);
             rt.spawn(async move {
                 let h = cached_history(e, &sub, tf, &stats).await;
                 let mut a = agg.lock().unwrap();
@@ -898,7 +932,7 @@ fn active_keys(demo: bool, real: &HashMap<Exchange, Keys>, ex: Exchange) -> Opti
 impl Engine {
     pub fn new() -> Self {
         let real_keys: HashMap<Exchange, Keys> = trade::KEY_VENUES.into_iter().filter_map(|ex| Some((ex, trade::keychain(ex)?))).collect();
-        Engine { agg: Default::default(), stats: Default::default(), base: String::new(), rt: None, tx: None, started: vec![], tfs: vec![], venue_tasks: HashMap::new(), tickers: Default::default(), funding: Default::default(), fng: Default::default(), poly: Default::default(), wants_poly: Default::default(), signals: Default::default(), account: {
+        Engine { agg: Default::default(), stats: Default::default(), base: String::new(), quote: "USDT".into(), rt: None, tx: None, started: vec![], tfs: vec![], venue_tasks: HashMap::new(), venue_gen: HashMap::new(), fx_tx: None, tickers: Default::default(), funding: Default::default(), fng: Default::default(), poly: Default::default(), wants_poly: Default::default(), signals: Default::default(), account: {
             let mut a = Account::default();
             a.keys = trade::KEY_VENUES.into_iter().filter_map(|ex| Some((ex, active_keys(depth::demo::on(), &real_keys, ex)?))).collect();
             Arc::new(Mutex::new(a))
@@ -906,7 +940,7 @@ impl Engine {
             hunt: Default::default(), scan: Default::default(), hunter_rt: None, mini: None }
     }
 
-    /// (Re)subscribe everything for `base`: spot + perp live and history, USDT/USD, heatmap sampling.
+    /// (Re)subscribe everything for `base` in `self.quote`: spot + perp live and history, heatmap sampling.
     pub fn start(&mut self, base: &str, ctx: &eframe::egui::Context) {
         if let Some(rt) = self.rt.take() { rt.shutdown_background(); }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
@@ -915,7 +949,7 @@ impl Engine {
         self.agg.lock().unwrap().load_opt_hist(&self.base);
         // fresh per base: a fetch still in flight for the old base writes into the old one
         self.poly = Default::default();
-        depth::demo::set_market(self.agg.clone(), &self.base, self.watched.clone());
+        depth::demo::set_market(self.agg.clone(), &self.base, &self.quote, self.watched.clone());
         self.stats = Arc::new(Mutex::new(Stats { hist_pending: self.venues().len() * HISTORY_MARKETS.len(), hist_total: self.venues().len() * HISTORY_MARKETS.len(), ..Default::default() }));
         self.started = vec![];
         self.tfs = vec![];
@@ -1004,9 +1038,13 @@ impl Engine {
 
         // USDT/USD for cross-venue USD views, from Kraken and Coinbase books
         let (fx_tx, mut fx_rx) = unbounded_channel::<Msg>();
-        // the venues switched on only: with both off USDT counts as 1 USD
-        for e in [Exchange::Kraken, Exchange::Coinbase].into_iter().filter(|e| !self.off.contains(e)) {
-            ex::spawn(e, &Sub { market: Market::Spot, base: "USDT".into(), quote: "USD".into() }, fx_tx.clone());
+        self.fx_tx = Some(fx_tx.clone());
+        // the venues switched on only: with both off USDT counts as 1 USD. The handles are kept
+        // per venue, so switching one off closes its feed and switching it on starts it again.
+        let fx_on: Vec<Exchange> = [Exchange::Kraken, Exchange::Coinbase].into_iter().filter(|e| !self.off.contains(e)).collect();
+        for e in fx_on {
+            let hs = ex::spawn(e, &Sub { market: Market::Spot, base: "USDT".into(), quote: "USD".into() }, fx_tx.clone());
+            self.venue_tasks.entry(e).or_default().extend(hs);
         }
         let (agg, stats) = (self.agg.clone(), self.stats.clone());
         rt.spawn(async move {
@@ -1340,7 +1378,10 @@ impl Engine {
         self.acct_rt = Some(rt);
     }
 
-    fn sub(&self, market: Market) -> Sub { Sub { market, base: self.base.clone(), quote: "USDT".into() } }
+    /// The linear symbol on screen (`BTC` + `USDC` -> `BTCUSDC`).
+    pub fn symbol(&self) -> String { trade::quoted(&self.base, &self.quote) }
+
+    fn sub(&self, market: Market) -> Sub { Sub { market, base: self.base.clone(), quote: self.quote.clone() } }
 
     fn spawn_market(&mut self, market: Market, tx: &UnboundedSender<Msg>) {
         if self.started.contains(&market) { return; }
@@ -1359,9 +1400,9 @@ impl Engine {
     fn spawn_borrow(&self, tx: &UnboundedSender<Msg>) {
         let Some(k) = self.account.lock().unwrap().keys.get(&Exchange::Binance).cloned() else { return };
         if self.off.contains(&Exchange::Binance) { return; }
-        let (cache, tx, base) = (self.borrow.clone(), tx.clone(), self.base.clone());
+        let (cache, tx, base, quote) = (self.borrow.clone(), tx.clone(), self.base.clone(), self.quote.clone());
         tokio::spawn(async move {
-            let assets = [base.as_str(), "USDT"];
+            let assets = [base.as_str(), quote.as_str()];
             let stale = stale_borrow(&cache.lock().unwrap(), &assets, now_ms());
             if !stale.is_empty() {
                 let list: Vec<&str> = stale.iter().map(String::as_str).collect();
@@ -1373,7 +1414,7 @@ impl Engine {
             let rows: Vec<(String, f64)> = { let c = cache.lock().unwrap(); assets.iter().filter_map(|a| c.get(*a).map(|(apr, _)| (a.to_string(), *apr))).collect() };
             let now = now_ms();
             for (asset, apr) in rows {
-                let _ = tx.send(Msg { ex: Exchange::Binance, market: Market::Margin, symbol: format!("{base}USDT").into(), ts: now, recv: now, ev: Event::BorrowRate { asset, apr } });
+                let _ = tx.send(Msg { ex: Exchange::Binance, market: Market::Margin, symbol: format!("{base}{quote}").into(), ts: now, recv: now, ev: Event::BorrowRate { asset, apr } });
             }
         });
     }
@@ -1404,6 +1445,9 @@ impl Engine {
     /// (it connects and loads its own history); every other venue keeps its connections.
     pub fn set_venue(&mut self, e: Exchange, on: bool, ctx: &eframe::egui::Context) {
         if on == !self.off.contains(&e) { return; }
+        // a history task started before this toggle must not put the venue back
+        let generation = self.venue_gen.entry(e).or_default().clone();
+        let mine = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if !on {
             self.off.insert(e);
             self.restart_hunter(ctx);
@@ -1421,31 +1465,48 @@ impl Engine {
             let mut a = self.agg.lock().unwrap();
             for m in HISTORY_MARKETS { a.expect_history(e, m); }
         }
+        // one load per market; the last one finishes the history once (it rebuilds every series)
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(HISTORY_MARKETS.len()));
         for market in HISTORY_MARKETS {
             let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
-            rt.spawn(async move {
+            let (generation, left) = (generation.clone(), left.clone());
+            let h = rt.spawn(async move {
                 let h = cached_history(e, &sub, 1, &stats).await;
                 let mut a = agg.lock().unwrap();
+                if generation.load(std::sync::atomic::Ordering::SeqCst) != mine { return; }
                 a.load_history(e, market, &h);
-                a.finish_history();
+                if left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 { a.finish_history(); }
                 ctx.request_repaint();
             });
+            self.venue_tasks.entry(e).or_default().push(h);
         }
-        for &tf in &self.tfs {
+        let tfs = self.tfs.clone();
+        for tf in tfs {
+            let left = Arc::new(std::sync::atomic::AtomicUsize::new(HISTORY_MARKETS.len()));
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
-                rt.spawn(async move {
+                let (generation, left) = (generation.clone(), left.clone());
+                let h = rt.spawn(async move {
                     let h = cached_history(e, &sub, tf, &stats).await;
                     let mut a = agg.lock().unwrap();
+                    if generation.load(std::sync::atomic::Ordering::SeqCst) != mine { return; }
                     a.load_history_tf(e, market, tf, &h);
-                    a.finish_history_tf(tf);
+                    if left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 { a.finish_history_tf(tf); }
                     ctx.request_repaint();
                 });
+                self.venue_tasks.entry(e).or_default().push(h);
             }
         }
         for &market in &self.started {
             let hs = ex::spawn(e, &self.sub(market), tx.clone());
             self.venue_tasks.entry(e).or_default().extend(hs);
+        }
+        // the USDT/USD cross rate follows this venue's spot book again
+        if matches!(e, Exchange::Kraken | Exchange::Coinbase) {
+            if let Some(fx) = self.fx_tx.clone() {
+                let hs = ex::spawn(e, &Sub { market: Market::Spot, base: "USDT".into(), quote: "USD".into() }, fx);
+                self.venue_tasks.entry(e).or_default().extend(hs);
+            }
         }
         if e == Exchange::Binance && self.started.contains(&Market::Margin) { self.spawn_borrow(&tx); }
     }
@@ -1487,12 +1548,13 @@ impl Engine {
     }
 
     /// The feed of a chart cell that shows another symbol than the active one, in `market` (see `CellFeed`).
-    pub fn cell_feed(&self, base: &str, market: Market, ctx: &eframe::egui::Context) -> CellFeed {
+    pub fn cell_feed(&self, base: &str, quote: &str, market: Market, ctx: &eframe::egui::Context) -> CellFeed {
         let venues = vec![Exchange::Binance];
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("cell").enable_all().build().expect("cell runtime");
         let base = base.to_uppercase();
-        let mut f = CellFeed { base: base.clone(), market, agg: Default::default(), venues, stats: Default::default(), tfs: vec![], older_done: Default::default(), rt: None };
-        let sub = Sub { market, base: base.clone(), quote: "USDT".into() };
+        let quote = quote.to_uppercase();
+        let mut f = CellFeed { base: base.clone(), quote: quote.clone(), market, agg: Default::default(), venues, stats: Default::default(), tfs: vec![], older_done: Default::default(), rt: None };
+        let sub = Sub { market, base: base.clone(), quote };
         let (tx, mut rx) = unbounded_channel::<Msg>();
         let agg = f.agg.clone();
         rt.spawn(async move {
@@ -1733,7 +1795,7 @@ impl Engine {
         let count = legs.len();
         let tif = if post_only { trade::Tif::PostOnly } else { trade::Tif::Gtc };
         // the ladder as one order against the limits, and every price against the band, before any is sent
-        let mid = venue_mid(&self.agg, &self.base, ex, &base.symbol);
+        let mid = venue_mid(&self.agg, &self.base, &self.quote, ex, &base.symbol);
         {
             let mut a = account.lock().unwrap();
             risk_gate(&mut a, ex, &OrderReq { kind: trade::Kind::Market, ..base.clone() }, mid)?;
@@ -1763,20 +1825,26 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn start_twap(&self, ex: Exchange, base: OrderReq, minutes: f64, slices: usize, max_slip_bps: f64, limit: Option<f64>, ctx: &eframe::egui::Context) -> Result<u64, String> {
         if !(minutes > 0.0) || slices == 0 { return Err("duration and slices must be positive".into()); }
+        // the sizes are planned up front: never for more children than a TWAP may send
+        let slices = slices.min(depth::algo::TWAP_MAX_SLICES);
         let rules = self.account.lock().unwrap().rules.get(&(ex, base.symbol.clone())).copied().ok_or("venue rules not loaded yet: try again in a second")?;
         let sizes = depth::algo::twap_slices(base.qty, slices, rules.step);
         if sizes.is_empty() || sizes.iter().any(|q| *q < rules.min_qty) { return Err(format!("each slice must be at least {} (try fewer slices)", rules.min_qty)); }
         let (Some(rt), account, agg, ctx) = (self.acct_rt.as_ref(), self.account.clone(), self.agg.clone(), ctx.clone()) else { return Err("not connected".into()) };
         // the whole TWAP as one order against the limits (each slice is checked again when sent)
-        risk_gate(&mut account.lock().unwrap(), ex, &base, venue_mid(&agg, &self.base, ex, &base.symbol))?;
+        risk_gate(&mut account.lock().unwrap(), ex, &base, venue_mid(&agg, &self.base, &self.quote, ex, &base.symbol))?;
         let id = depth::now_ms() as u64;
         let gap = Duration::from_secs_f64(minutes * 60.0 / sizes.len() as f64);
         let buy = base.side() == depth::Side::Buy;
         let demo = depth::demo::on();
-        account.lock().unwrap().algos.push(AlgoJob {
-            id, ex, symbol: base.symbol.clone(), buy, close: base.close, total: base.qty, sent: 0.0, slices: sizes.len(), done: 0,
-            started_ms: depth::now_ms(), end_ms: depth::now_ms() + (minutes * 60_000.0) as i64, status: "running".into(), cancelled: false, venue_id: None,
-        });
+        {
+            let mut a = account.lock().unwrap();
+            a.algos.push(AlgoJob {
+                id, ex, symbol: base.symbol.clone(), buy, close: base.close, total: base.qty, sent: 0.0, slices: sizes.len(), done: 0,
+                started_ms: depth::now_ms(), end_ms: depth::now_ms() + (minutes * 60_000.0) as i64, status: "running".into(), cancelled: false, venue_id: None,
+            });
+            a.trim_algos();
+        }
         rt.spawn(async move {
             let mut i = 0;
             while i < sizes.len() {
@@ -1817,10 +1885,14 @@ impl Engine {
         risk_gate(&mut account.lock().unwrap(), ex, &base, ref_px)?;
         let id = depth::now_ms() as u64;
         let now = depth::now_ms();
-        account.lock().unwrap().algos.push(AlgoJob {
-            id, ex, symbol: base.symbol.clone(), buy: base.side() == depth::Side::Buy, close: base.close, total: base.qty, sent: 0.0, slices: 0, done: 0,
-            started_ms: now, end_ms: now + minutes as i64 * 60_000, status: "starting".into(), cancelled: false, venue_id: None,
-        });
+        {
+            let mut a = account.lock().unwrap();
+            a.algos.push(AlgoJob {
+                id, ex, symbol: base.symbol.clone(), buy: base.side() == depth::Side::Buy, close: base.close, total: base.qty, sent: 0.0, slices: 0, done: 0,
+                started_ms: now, end_ms: now + minutes as i64 * 60_000, status: "starting".into(), cancelled: false, venue_id: None,
+            });
+            a.trim_algos();
+        }
         rt.spawn(async move {
             let k = account.lock().unwrap().keys.get(&ex).cloned();
             let key = (ex, base.symbol.clone());
@@ -1979,7 +2051,7 @@ impl Engine {
     /// showed it: a fill landing between that and the cancel is placed again (read each venue's cancel
     /// answer for its final fill to close that).
     pub fn replace_order(&self, o: &OpenOrder, spot: bool, price: f64, qty: f64, ctx: &eframe::egui::Context) {
-        let (Some(rt), account, ctx, o, agg, base) = (self.acct_rt.as_ref(), self.account.clone(), ctx.clone(), o.clone(), self.agg.clone(), self.base.clone()) else { return };
+        let (Some(rt), account, ctx, o, agg, base, quote) = (self.acct_rt.as_ref(), self.account.clone(), ctx.clone(), o.clone(), self.agg.clone(), self.base.clone(), self.quote.clone()) else { return };
         rt.spawn(async move {
             let Some(k) = account.lock().unwrap().keys.get(&o.ex).cloned() else { return };
             let what = format!("{:?} {} {} {}@{} -> {qty}@{price}", o.ex, o.symbol, o.id, o.qty, o.price);
@@ -1999,7 +2071,7 @@ impl Engine {
             let req = OrderReq { symbol: o.symbol.clone(), close: o.closes(), kind: trade::Kind::Limit { price, tif }, qty: total - o.filled, client_id: None, attach: None,
                 pos: o.pos.unwrap_or(if o.closes() { opp(o.side) } else { o.side }) };
             // the new order against the risk limits too (in the task: the caller may hold the agg lock)
-            let mid = if spot { 0.0 } else { venue_mid(&agg, &base, o.ex, &o.symbol) };
+            let mid = if spot { 0.0 } else { venue_mid(&agg, &base, &quote, o.ex, &o.symbol) };
             if !spot { let gate = risk_gate(&mut account.lock().unwrap(), o.ex, &req, mid); if let Err(e) = gate { return fail(format!("risk limit: {e}")); } }
             if trade::amends(&o, spot) {
                 match trade::amend(o.ex, &k, &o, spot, price, total, &r).await {
@@ -2012,7 +2084,7 @@ impl Engine {
             }
             // cancel + place: a post-only order that would take is refused by the venue after the cancel, leaving
             // nothing resting: checked against the book first, nothing is cancelled when it would
-            if trade::post_only(&o) && let Some(why) = post_only_cross(o.side, price, venue_bbo(&agg, &base, o.ex, &o.symbol, spot)) {
+            if trade::post_only(&o) && let Some(why) = post_only_cross(o.side, price, venue_bbo(&agg, &base, &quote, o.ex, &o.symbol, spot)) {
                 return fail(format!("{why}; nothing was cancelled"));
             }
             // cancel + place: the new order must pass as one, and the position mode be known, before the old one goes
@@ -2058,6 +2130,29 @@ impl Engine {
         });
     }
 
+    /// The stop-limit or market choice of a drag on an open position. The intent was already decided;
+    /// this only sends it, and refuses again when the mark has moved to the wrong side.
+    pub fn place_protect(&self, ex: Exchange, symbol: String, pos: depth::Side, take_profit: bool, price: f64, stop_limit: bool, qty: Option<f64>, id: Option<String>, ctx: &eframe::egui::Context) {
+        let Some(rt) = self.acct_rt.as_ref() else { return };
+        let (account, ctx) = (self.account.clone(), ctx.clone());
+        rt.spawn(async move {
+            let Some(k) = account.lock().unwrap().keys.get(&ex).cloned() else { return };
+            let mark = account.lock().unwrap().positions.iter().find(|p| p.ex == ex && p.symbol == symbol && p.side == pos).map(|p| p.mark).unwrap_or(0.0);
+            let trigger = id.as_ref().and_then(|id| account.lock().unwrap().tpsl.iter().find(|t| t.ex == ex && &t.id == id).map(|t| t.trigger)).unwrap_or_default();
+            let how = if stop_limit { trade::tpsl::CloseHow::StopLimit } else { trade::tpsl::CloseHow::Market };
+            let intent = trade::tpsl::DragIntent { take_profit, price, how, qty };
+            let cached = account.lock().unwrap().modes.get(&(ex, symbol.clone())).copied().flatten();
+            let res = async {
+                let m = match cached { Some(m) => m, None => trade::mode(ex, &k, &symbol).await? };
+                trade::tpsl::place_drag(ex, &k, &symbol, pos, m, mark, intent, id.as_deref(), trigger).await
+            }.await;
+            let what = format!("{ex:?} {symbol} {} @ {price} {}", if take_profit { "TP" } else { "SL" }, if stop_limit { "stop-limit" } else { "market" });
+            let mut a = account.lock().unwrap();
+            match res { Ok(()) => a.note(format!("OK {what}"), true), Err(e) => a.note(format!("FAIL {what}: {e:#}"), false) }
+            ctx.request_repaint();
+        });
+    }
+
     /// Move a TP / SL trigger (dragged on the chart): a whole-position one is replaced in place, a
     /// partial one is re-added at the new price after its cancel succeeded.
     pub fn move_tpsl(&self, t: &trade::tpsl::TpSl, price: f64, ctx: &eframe::egui::Context) {
@@ -2071,10 +2166,7 @@ impl Engine {
                 let (tp, sl) = if t.take_profit { (Some(price), None) } else { (None, Some(price)) };
                 match t.qty {
                     None => trade::tpsl::set_position_tpsl(t.ex, &k, &t.symbol, t.pos, m, tp, sl, t.trigger).await,
-                    Some(q) => {
-                        trade::tpsl::cancel(t.ex, &k, &t.symbol, &t.id).await?;
-                        trade::tpsl::add_partial(t.ex, &k, &t.symbol, t.pos, m, t.take_profit, price, q, t.trigger).await.map(|_| ())
-                    }
+                    Some(_) => trade::tpsl::move_partial(&k, &t, price, m).await,
                 }
             }.await;
             let what = format!("{:?} {} {} -> {price}", t.ex, t.symbol, if t.take_profit { "TP" } else { "SL" });
@@ -2214,7 +2306,7 @@ impl Engine {
         let (keys, symbols) = {
             let a = self.account.lock().unwrap();
             let mut syms: Vec<String> = a.positions.iter().map(|p| p.symbol.clone()).chain(a.orders.iter().map(|o| o.symbol.clone())).collect();
-            syms.push(trade::symbol(&self.base));
+            syms.push(self.symbol());
             syms.sort();
             syms.dedup();
             (a.keys.iter().filter(|(e, _)| !a.history_loading.contains(e)).map(|(e, k)| (*e, k.clone())).collect::<Vec<_>>(), syms)
@@ -2333,7 +2425,12 @@ fn older_plan(a: &Agg, done: &mut std::collections::HashSet<(Exchange, Market, u
     }).collect()
 }
 
-fn cache_key(ex: Exchange, sub: &Sub, tf: u32) -> String { format!("{}/{ex:?}-{:?}-{tf}m", sub.base, sub.market) }
+fn cache_key(ex: Exchange, sub: &Sub, tf: u32) -> String {
+    // Preserve the existing USDT key so its local cache is reused. Other quotes, including USDC,
+    // get a distinct namespace so equal base/market/timeframe bars cannot collide.
+    let quote = if sub.quote.eq_ignore_ascii_case("USDT") { String::new() } else { format!("-{}", sub.quote.to_ascii_uppercase()) };
+    format!("{}/{ex:?}-{:?}{quote}-{tf}m", sub.base, sub.market)
+}
 
 /// Bars to fetch on top of a cache whose last bar opened at `tip`: those since it (+2 to refresh
 /// the forming candle and overlap). None without a cache or when the cache is older than the
@@ -2358,7 +2455,12 @@ async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stat
         (_, Ok(f), _) => f,
         (c, Err(e), _) => {
             eprintln!("[history] {ex:?} {:?} {tf}m: {e:#}", sub.market);
-            stats.lock().unwrap().hist_errors.push(format!("{ex:?} {:?} {tf}m: {e:#}", sub.market));
+            {
+                let mut s = stats.lock().unwrap();
+                // the errors are a status hint, not a log: keep the newest ones
+                if s.hist_errors.len() >= 32 { s.hist_errors.remove(0); }
+                s.hist_errors.push(format!("{ex:?} {:?} {tf}m: {e:#}", sub.market));
+            }
             return with_recorded_oi(c.unwrap_or_default(), ex, sub, tf);
         }
     };
@@ -2707,6 +2809,25 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_keeps_usdt_compatibility_and_separates_usdc() {
+        let sub = |quote: &str| Sub { market: Market::Perp, base: "BTC".into(), quote: quote.into() };
+        assert_eq!(cache_key(Exchange::Binance, &sub("USDT"), 60), "BTC/Binance-Perp-60m");
+        assert_eq!(cache_key(Exchange::Binance, &sub("USDC"), 60), "BTC/Binance-Perp-USDC-60m");
+        assert_ne!(cache_key(Exchange::Binance, &sub("USDC"), 1), cache_key(Exchange::Binance, &sub("USDT"), 1));
+        assert_ne!(cache_key(Exchange::Binance, &sub("USDC"), 60), cache_key(Exchange::Binance, &sub("USDC"), 15));
+    }
+
+    #[test]
+    fn cell_feed_subscription_retains_its_quote_for_tf_and_scroll_back() {
+        let feed = CellFeed {
+            base: "BTC".into(), quote: "USDC".into(), market: Market::Perp, agg: Default::default(),
+            venues: vec![Exchange::Binance], stats: Default::default(), tfs: vec![], older_done: Default::default(), rt: None,
+        };
+        let sub = feed.subscription();
+        assert_eq!((sub.base.as_str(), sub.quote.as_str(), sub.market), ("BTC", "USDC", Market::Perp));
+    }
+
+    #[test]
     fn active_keys_are_demo_on_tradable_venues_in_demo_mode() {
         let real: HashMap<Exchange, Keys> = [(Exchange::Bybit, Keys { key: "real".into(), secret: "s".into(), extra: None, demo: false })].into();
         assert!(active_keys(true, &real, Exchange::Bybit).is_some_and(|k| k.demo) && active_keys(true, &real, Exchange::Okx).is_some_and(|k| k.demo));
@@ -2899,9 +3020,9 @@ mod tests {
         a.keys.insert(ex, real.clone());
         assert!(same_keys(&a, ex, &real) && !same_keys(&a, Exchange::Okx, &real));
         // demo switched on, or other keys saved, while the request was out
-        a.keys.insert(ex, Keys { demo: true, ..real.clone() });
+        a.keys.insert(ex, Keys { key: real.key.clone(), secret: real.secret.clone(), extra: None, demo: true });
         assert!(!same_keys(&a, ex, &real));
-        a.keys.insert(ex, Keys { key: "k2".into(), ..real.clone() });
+        a.keys.insert(ex, Keys { key: "k2".into(), secret: real.secret.clone(), extra: None, demo: false });
         assert!(!same_keys(&a, ex, &real));
     }
 
@@ -3012,6 +3133,19 @@ mod tests {
         // at most ten plans are kept
         for _ in 0..12 { a.record_plan(&[leg(Exchange::Binance, "x", 1.0)]); }
         assert_eq!(a.plans.len(), 10);
+    }
+
+    #[test]
+    fn algo_list_keeps_the_newest_finished() {
+        let mut a = Account::default();
+        let job = |id: u64, status: &str| AlgoJob { id, ex: Exchange::Bybit, symbol: "BTCUSDT".into(), buy: true, close: false, total: 1.0, sent: 0.0, slices: 1, done: 0, started_ms: 0, end_ms: 0, status: status.into(), cancelled: false, venue_id: None };
+        for i in 0..100 { a.algos.push(job(i, "done")); }
+        a.algos.push(job(100, "running"));
+        a.trim_algos();
+        // the running job and the newest 32 finished ones
+        assert_eq!(a.algos.len(), 33);
+        assert_eq!(a.algos.first().unwrap().id, 68);
+        assert_eq!(a.algos.last().unwrap().id, 100);
     }
 
     #[test]
@@ -3126,10 +3260,44 @@ mod tests {
         assert!(!apply(&mut a, ex, E::Down));
         assert!(!apply(&mut a, ex, E::Liquidated { symbol: "BTCUSDT".into(), side: Side::Buy, qty: 1.0, price: 90.0 }));
     }
+
+    #[test]
+    fn usdc_and_usdt_stay_separate_rows_and_mini_ticks() {
+        let fut = serde_json::json!([
+            {"symbol":"BTCUSDT","lastPrice":"100","priceChangePercent":"1.5","quoteVolume":"50","highPrice":"110","lowPrice":"90","volume":"1"},
+            {"symbol":"BTCUSDC","lastPrice":"101","priceChangePercent":"2.5","quoteVolume":"20","highPrice":"111","lowPrice":"91","volume":"0.4"},
+            {"symbol":"BTCUSD_PERP","lastPrice":"99","priceChangePercent":"0","quoteVolume":"9","highPrice":"1","lowPrice":"1","volume":"1"}
+        ]);
+        let spot = serde_json::json!([
+            {"symbol":"BTCUSDT","lastPrice":"100","openPrice":"100","quoteVolume":"5","highPrice":"110","lowPrice":"90","volume":"0.1"},
+            {"symbol":"BTCUSDC","lastPrice":"101","openPrice":"100","quoteVolume":"3","highPrice":"111","lowPrice":"91","volume":"0.05"}
+        ]);
+        let rows = binance_picker_rows(&fut, &spot);
+        assert_eq!(rows.iter().filter(|t| t.base == "BTC").count(), 2);
+        let usdt = rows.iter().find(|t| t.base == "BTC" && t.quote == "USDT").unwrap();
+        let usdc = rows.iter().find(|t| t.base == "BTC" && t.quote == "USDC").unwrap();
+        assert_eq!((usdt.last, usdt.quote_vol), (100.0, 55.0));
+        assert_eq!((usdc.last, usdc.quote_vol), (101.0, 23.0));
+        assert_eq!(split_listed("BTC-USDC-SWAP", TAIL_OKX), Some(("BTC", "USDC")));
+        assert_eq!(split_listed("ETH-USDT-SWAP", TAIL_OKX), Some(("ETH", "USDT")));
+        assert_eq!(split_listed("ETH_USDC", TAIL_UNDER), Some(("ETH", "USDC")));
+        assert_eq!(split_listed("SOLUSDT", TAIL_CONCAT), Some(("SOL", "USDT")));
+        assert_eq!(split_listed("SOLUSDC", TAIL_CONCAT), Some(("SOL", "USDC")));
+        let held = Mutex::new(vec![usdt.clone(), usdc.clone()]);
+        mini_to_picker(&held, &serde_json::json!([
+            {"s":"BTCUSDC","c":"130","o":"100","h":"140","l":"95"},
+            {"s":"BTCUSDT","c":"80","o":"100","h":"90","l":"70"}
+        ]));
+        let g = held.lock().unwrap();
+        let usdt = g.iter().find(|t| t.quote == "USDT").unwrap();
+        let usdc = g.iter().find(|t| t.quote == "USDC").unwrap();
+        assert_eq!((usdc.last, usdt.last), (130.0, 80.0));
+        assert!((usdc.chg_pct - 30.0).abs() < 1e-9 && (usdt.chg_pct - -20.0).abs() < 1e-9);
+    }
 }
 
-/// Every USDT/USDC-quoted base on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
-/// Hyperliquid, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
+/// Every USDT and USDC linear market on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
+/// Hyperliquid on the USDT row, Bitget, Gate and MEXC perps), merged by base and quote: price and 24h change from the first venue that lists it,
 /// quote volume and open interest summed. A venue that fails is skipped.
 /// A venue switched off in the status bar (`off`) is never asked: MEXC's 2 MB contract list and every ticker list were
 /// read regardless.
@@ -3141,9 +3309,88 @@ impl std::error::Error for Off {}
 async fn unless<T>(skip: bool, f: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> { if skip { Err(Off.into()) } else { f.await } }
 fn log_fetch(e: &anyhow::Error, what: &str) { if !e.is::<Off>() { eprintln!("[tickers {what}] {e:#}") } }
 
+fn ok_base(b: &str) -> bool { !b.is_empty() && !b.contains('_') && !b.contains('-') && b.is_ascii() }
+
+/// Base and quote of a linear symbol. `tails` are the venue's suffixes (`USDT`, `-USDC-SWAP`, `_USDC`).
+fn split_listed<'a>(sym: &'a str, tails: &[(&str, &str)]) -> Option<(&'a str, &'static str)> {
+    for (tail, q) in tails {
+        if let Some(b) = sym.strip_suffix(tail) {
+            if ok_base(b) { return Some((b, if *q == "USDC" { "USDC" } else { "USDT" })); }
+        }
+    }
+    None
+}
+
+const TAIL_CONCAT: &[(&str, &str)] = &[("USDT", "USDT"), ("USDC", "USDC")];
+const TAIL_OKX: &[(&str, &str)] = &[("-USDT-SWAP", "USDT"), ("-USDC-SWAP", "USDC")];
+const TAIL_UNDER: &[(&str, &str)] = &[("_USDT", "USDT"), ("_USDC", "USDC")];
+
+struct PickIn {
+    ex: Exchange, base: String, quote: String, last: f64, chg: f64, vol: f64,
+    high: f64, low: f64, base_vol: f64, oi: f64, funding_h: Option<f64>,
+}
+
+fn push_in(rows: &mut Vec<PickIn>, ex: Exchange, base: &str, quote: &str, last: f64, chg: f64, vol: f64, hi: f64, lo: f64, bvol: f64, oi: f64, fh: Option<f64>) {
+    if ok_base(base) && last > 0.0 {
+        rows.push(PickIn { ex, base: base.to_string(), quote: quote.to_string(), last, chg, vol, high: hi, low: lo, base_vol: bvol, oi, funding_h: fh });
+    }
+}
+
+fn merge_picks(rows: Vec<PickIn>) -> Vec<Ticker> {
+    let mut by: HashMap<(String, String), Ticker> = HashMap::new();
+    for r in rows {
+        let key = (r.base.clone(), r.quote.clone());
+        let t = by.entry(key).or_insert(Ticker {
+            base: r.base, quote: r.quote, last: r.last, chg_pct: r.chg, quote_vol: 0.0,
+            high: r.high, low: r.low, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None,
+        });
+        t.quote_vol += r.vol;
+        t.base_vol += r.base_vol;
+        let oi = if r.oi.is_finite() && r.oi > 0.0 { r.oi * r.last } else { 0.0 };
+        t.oi_usd += oi;
+        if t.funding_h.is_none() { t.funding_h = r.funding_h; }
+        if t.high <= 0.0 { t.high = r.high; t.low = r.low; }
+        match t.per.iter_mut().find(|s| s.ex == r.ex) {
+            Some(s) => { s.vol += r.vol; s.oi_usd += oi; if s.funding_h.is_none() { s.funding_h = r.funding_h; } }
+            None => t.per.push(Share { ex: r.ex, vol: r.vol, oi_usd: oi, funding_h: r.funding_h }),
+        }
+    }
+    let mut t: Vec<Ticker> = by.into_values().collect();
+    t.sort_by(|a, b| b.quote_vol.total_cmp(&a.quote_vol).then(a.base.cmp(&b.base)).then(a.quote.cmp(&b.quote)));
+    t
+}
+
+fn binance_fut_picks(v: &serde_json::Value, oi_of: impl Fn(&str) -> f64, fund: &HashMap<(Exchange, String), VenueFunding>) -> Vec<PickIn> {
+    let mut rows = Vec::new();
+    for x in v.as_array().into_iter().flatten() {
+        let Some(s) = x["symbol"].as_str() else { continue };
+        let Some((b, q)) = split_listed(s, TAIL_CONCAT) else { continue };
+        let fh = fund.get(&(Exchange::Binance, s.to_string())).map(|f| f.rate / f.interval_h);
+        push_in(&mut rows, Exchange::Binance, b, q, depth::num(&x["lastPrice"]), depth::num(&x["priceChangePercent"]), depth::num(&x["quoteVolume"]), depth::num(&x["highPrice"]), depth::num(&x["lowPrice"]), depth::num(&x["volume"]), oi_of(s), fh);
+    }
+    rows
+}
+
+fn binance_spot_picks(v: &serde_json::Value) -> Vec<PickIn> {
+    let mut rows = Vec::new();
+    for x in v.as_array().into_iter().flatten() {
+        let Some(s) = x["symbol"].as_str() else { continue };
+        let Some((b, q)) = split_listed(s, TAIL_CONCAT) else { continue };
+        let (l, o) = (depth::num(&x["lastPrice"]), depth::num(&x["openPrice"]));
+        push_in(&mut rows, Exchange::Binance, b, q, l, if o > 0.0 { (l / o - 1.0) * 100.0 } else { 0.0 }, depth::num(&x["quoteVolume"]), depth::num(&x["highPrice"]), depth::num(&x["lowPrice"]), depth::num(&x["volume"]), 0.0, None);
+    }
+    rows
+}
+
+/// Picker rows from the Binance futures 24h payload and the Binance spot payload `all_tickers` already reads.
+pub(crate) fn binance_picker_rows(futures: &serde_json::Value, spot: &serde_json::Value) -> Vec<Ticker> {
+    let mut rows = binance_fut_picks(futures, |_| 0.0, &HashMap::new());
+    rows.extend(binance_spot_picks(spot));
+    merge_picks(rows)
+}
+
 async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
     use depth::{num, ws};
-    let ok = |b: &str| !b.is_empty() && !b.contains('_') && !b.contains('-') && b.is_ascii();
     let unify = depth::hunter::unify;
     let hl_req = serde_json::json!({"type": "metaAndAssetCtxs"});
     let mut fund: HashMap<(Exchange, String), VenueFunding> = HashMap::new();
@@ -3185,26 +3432,13 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
         .filter_map(|x| Some((x["symbol"].as_str()?.to_string(), num(&x["contractSize"])))).collect();
     if let Ok(v) = &bf { binance_oi(v).await; }
     let bin_oi = BIN_OI.lock().unwrap().1.clone();
-    // (venue, base, last, change %, quote vol, high, low, base vol, OI in base units, hourly funding)
-    let mut rows: Vec<(Exchange, String, f64, f64, f64, f64, f64, f64, f64, Option<f64>)> = vec![];
-    let mut push = |ex: Exchange, base: &str, last: f64, chg: f64, vol: f64, hi: f64, lo: f64, bvol: f64, oi: f64, fh: Option<f64>| if ok(base) && last > 0.0 { rows.push((ex, base.to_string(), last, chg, vol, hi, lo, bvol, oi, fh)); };
-    let bin_fh = |sym: &str| fund.get(&(Exchange::Binance, sym.to_string())).map(|f| f.rate / f.interval_h);
+    let mut rows = Vec::new();
     match bf {
-        Ok(v) => for x in v.as_array().into_iter().flatten() {
-            if let Some(s) = x["symbol"].as_str() {
-                if let Some(b) = s.strip_suffix("USDT") { push(Exchange::Binance, b, num(&x["lastPrice"]), num(&x["priceChangePercent"]), num(&x["quoteVolume"]), num(&x["highPrice"]), num(&x["lowPrice"]), num(&x["volume"]), bin_oi.get(s).copied().unwrap_or(0.0), bin_fh(s)); }
-            }
-        },
+        Ok(v) => rows.extend(binance_fut_picks(&v, |s| bin_oi.get(s).copied().unwrap_or(0.0), &fund)),
         Err(e) => log_fetch(&e, "binance futures"),
     }
     match bs {
-        // MINI has no change percent: derive it from the open
-        Ok((_, v)) => for x in v.as_array().into_iter().flatten() {
-            if let Some(b) = x["symbol"].as_str().and_then(|s| s.strip_suffix("USDT")) {
-                let (l, o) = (num(&x["lastPrice"]), num(&x["openPrice"]));
-                push(Exchange::Binance, b, l, if o > 0.0 { (l / o - 1.0) * 100.0 } else { 0.0 }, num(&x["quoteVolume"]), num(&x["highPrice"]), num(&x["lowPrice"]), num(&x["volume"]), 0.0, None);
-            }
-        },
+        Ok((_, v)) => rows.extend(binance_spot_picks(&v)),
         Err(e) => log_fetch(&e, "binance spot"),
     }
     match by {
@@ -3214,12 +3448,13 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
                     fund.insert((Exchange::Bybit, sym.into()), VenueFunding { rate: num(&x["fundingRate"]), interval_h: { let h = num(&x["fundingIntervalHour"]); if h > 0.0 { h } else { 8.0 } }, next_ms: num(&x["nextFundingTime"]) as i64 });
                 }
             }
-            if let Some(b) = x["symbol"].as_str().and_then(|s| s.strip_suffix("USDT")).and_then(|b| unify(Exchange::Bybit, b)) { 
-                // `openInterest` counts both sides
-                let oi = depth::opt_num(&x["singleOpenInterest"]).unwrap_or(num(&x["openInterest"]) / 2.0);
-                let h = num(&x["fundingIntervalHour"]);
-                push(Exchange::Bybit, &b, num(&x["lastPrice"]), num(&x["price24hPcnt"]) * 100.0, num(&x["turnover24h"]), num(&x["highPrice24h"]), num(&x["lowPrice24h"]), num(&x["volume24h"]), oi,
-                    depth::opt_num(&x["fundingRate"]).filter(|_| h > 0.0).map(|r| r / h));
+            if let Some((b0, q)) = x["symbol"].as_str().and_then(|s| split_listed(s, TAIL_CONCAT)) {
+                if let Some(b) = unify(Exchange::Bybit, b0) {
+                    let oi = depth::opt_num(&x["singleOpenInterest"]).unwrap_or(num(&x["openInterest"]) / 2.0);
+                    let h = num(&x["fundingIntervalHour"]);
+                    push_in(&mut rows, Exchange::Bybit, &b, q, num(&x["lastPrice"]), num(&x["price24hPcnt"]) * 100.0, num(&x["turnover24h"]), num(&x["highPrice24h"]), num(&x["lowPrice24h"]), num(&x["volume24h"]), oi,
+                        depth::opt_num(&x["fundingRate"]).filter(|_| h > 0.0).map(|r| r / h));
+                }
             }
         },
         Err(e) => log_fetch(&e, "bybit"),
@@ -3227,10 +3462,11 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
     match ox {
         Ok((_, v)) => for x in v["data"].as_array().into_iter().flatten() {
             let id = x["instId"].as_str().unwrap_or_default();
-            if let Some(b) = id.strip_suffix("-USDT-SWAP").and_then(|b| unify(Exchange::Okx, b)) {
-                let (l, o) = (num(&x["last"]), num(&x["open24h"]));
-                // volCcy24h and oiCcy are in base units for USDT swaps
-                push(Exchange::Okx, &b, l, if o > 0.0 { (l / o - 1.0) * 100.0 } else { 0.0 }, num(&x["volCcy24h"]) * l, num(&x["high24h"]), num(&x["low24h"]), num(&x["volCcy24h"]), okx_oi.get(id).copied().unwrap_or(0.0), None);
+            if let Some((b0, q)) = split_listed(id, TAIL_OKX) {
+                if let Some(b) = unify(Exchange::Okx, b0) {
+                    let (l, o) = (num(&x["last"]), num(&x["open24h"]));
+                    push_in(&mut rows, Exchange::Okx, &b, q, l, if o > 0.0 { (l / o - 1.0) * 100.0 } else { 0.0 }, num(&x["volCcy24h"]) * l, num(&x["high24h"]), num(&x["low24h"]), num(&x["volCcy24h"]), okx_oi.get(id).copied().unwrap_or(0.0), None);
+                }
             }
         },
         Err(e) => log_fetch(&e, "okx"),
@@ -3240,10 +3476,10 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
             let names = v[0]["universe"].as_array().cloned().unwrap_or_default();
             for (u, c) in names.iter().zip(v[1].as_array().into_iter().flatten()) {
                 let (l, p) = (num(&c["markPx"]), num(&c["prevDayPx"]));
-                // Hyperliquid funds hourly
+                // Hyperliquid has no USDT/USDC suffix; it stays on the USDT row the book already uses
                 if let Some(b) = u["name"].as_str().and_then(|b| unify(Exchange::Hyperliquid, b)) {
                     fund.insert((Exchange::Hyperliquid, format!("{b}USDT")), VenueFunding { rate: num(&c["funding"]), interval_h: 1.0, next_ms: (depth::now_ms() / 3_600_000 + 1) * 3_600_000 });
-                    push(Exchange::Hyperliquid, &b, l, if p > 0.0 { (l / p - 1.0) * 100.0 } else { 0.0 }, num(&c["dayNtlVlm"]), 0.0, 0.0, num(&c["dayBaseVlm"]), num(&c["openInterest"]), depth::opt_num(&c["funding"]));
+                    push_in(&mut rows, Exchange::Hyperliquid, &b, "USDT", l, if p > 0.0 { (l / p - 1.0) * 100.0 } else { 0.0 }, num(&c["dayNtlVlm"]), 0.0, 0.0, num(&c["dayBaseVlm"]), num(&c["openInterest"]), depth::opt_num(&c["funding"]));
                 }
             }
         }
@@ -3251,50 +3487,38 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
     }
     match bg {
         Ok((_, v)) => for x in v["data"].as_array().into_iter().flatten() {
-            if let Some(b) = x["symbol"].as_str().and_then(|s| s.strip_suffix("USDT")).and_then(|b| unify(Exchange::Bitget, b)) {
-                push(Exchange::Bitget, &b, num(&x["lastPr"]), num(&x["change24h"]) * 100.0, num(&x["quoteVolume"]), num(&x["high24h"]), num(&x["low24h"]), num(&x["baseVolume"]), num(&x["holdingAmount"]), None);
+            if let Some((b0, q)) = x["symbol"].as_str().and_then(|s| split_listed(s, TAIL_CONCAT)) {
+                if let Some(b) = unify(Exchange::Bitget, b0) {
+                    push_in(&mut rows, Exchange::Bitget, &b, q, num(&x["lastPr"]), num(&x["change24h"]) * 100.0, num(&x["quoteVolume"]), num(&x["high24h"]), num(&x["low24h"]), num(&x["baseVolume"]), num(&x["holdingAmount"]), None);
+                }
             }
         },
         Err(e) => log_fetch(&e, "bitget"),
     }
     match gt {
         Ok((_, v)) => for x in v.as_array().into_iter().flatten() {
-            if let Some(b) = x["contract"].as_str().and_then(|s| s.strip_suffix("_USDT")).and_then(|b| unify(Exchange::Gate, b)) {
-                push(Exchange::Gate, &b, num(&x["last"]), num(&x["change_percentage"]), num(&x["volume_24h_quote"]), num(&x["high_24h"]), num(&x["low_24h"]), num(&x["volume_24h_base"]), num(&x["total_size"]) * num(&x["quanto_multiplier"]), None);
+            if let Some((b0, q)) = x["contract"].as_str().and_then(|s| split_listed(s, TAIL_UNDER)) {
+                if let Some(b) = unify(Exchange::Gate, b0) {
+                    push_in(&mut rows, Exchange::Gate, &b, q, num(&x["last"]), num(&x["change_percentage"]), num(&x["volume_24h_quote"]), num(&x["high_24h"]), num(&x["low_24h"]), num(&x["volume_24h_base"]), num(&x["total_size"]) * num(&x["quanto_multiplier"]), None);
+                }
             }
         },
         Err(e) => log_fetch(&e, "gate"),
     }
     match mx {
-        // volume24 is in contracts: base volume from the quote amount
         Ok((_, v)) => for x in v["data"].as_array().into_iter().flatten() {
             let sym = x["symbol"].as_str().unwrap_or_default();
-            if let Some(b) = sym.strip_suffix("_USDT").and_then(|b| unify(Exchange::Mexc, b)) {
-                let (l, q) = (num(&x["lastPrice"]), num(&x["amount24"]));
-                let oi = num(&x["holdVol"]) * mexc_ct.get(sym).copied().unwrap_or(0.0);
-                push(Exchange::Mexc, &b, l, num(&x["riseFallRate"]) * 100.0, q, num(&x["high24Price"]), num(&x["lower24Price"]), if l > 0.0 { q / l } else { 0.0 }, oi, None);
+            if let Some((b0, q)) = split_listed(sym, TAIL_UNDER) {
+                if let Some(b) = unify(Exchange::Mexc, b0) {
+                    let (l, amt) = (num(&x["lastPrice"]), num(&x["amount24"]));
+                    let oi = num(&x["holdVol"]) * mexc_ct.get(sym).copied().unwrap_or(0.0);
+                    push_in(&mut rows, Exchange::Mexc, &b, q, l, num(&x["riseFallRate"]) * 100.0, amt, num(&x["high24Price"]), num(&x["lower24Price"]), if l > 0.0 { amt / l } else { 0.0 }, oi, None);
+                }
             }
         },
         Err(e) => log_fetch(&e, "mexc"),
     }
-    let mut by_base: std::collections::HashMap<String, Ticker> = Default::default();
-    for (ex, b, last, chg, vol, hi, lo, bvol, oi, fh) in rows {
-        let t = by_base.entry(b.clone()).or_insert(Ticker { base: b, last, chg_pct: chg, quote_vol: 0.0, high: hi, low: lo, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None });
-        t.quote_vol += vol;
-        t.base_vol += bvol;
-        let oi = if oi.is_finite() && oi > 0.0 { oi * last } else { 0.0 };
-        t.oi_usd += oi;
-        if t.funding_h.is_none() { t.funding_h = fh; }
-        if t.high <= 0.0 { t.high = hi; t.low = lo; }
-        // Binance futures and spot share one entry
-        match t.per.iter_mut().find(|s| s.ex == ex) {
-            Some(s) => { s.vol += vol; s.oi_usd += oi; if s.funding_h.is_none() { s.funding_h = fh; } }
-            None => t.per.push(Share { ex, vol, oi_usd: oi, funding_h: fh }),
-        }
-    }
-    let mut t: Vec<Ticker> = by_base.into_values().collect();
-    t.sort_by(|a, b| b.quote_vol.total_cmp(&a.quote_vol));
-    (t, fund)
+    (merge_picks(rows), fund)
 }
 
 /// Binance perp open interest (symbol -> base units) and the rotation cursor: Binance has no all-symbol OI,
@@ -3305,7 +3529,7 @@ const BIN_OI_BATCH: usize = 40;
 
 async fn binance_oi(tickers: &serde_json::Value) {
     let mut syms: Vec<(f64, String)> = tickers.as_array().into_iter().flatten()
-        .filter_map(|x| Some((depth::num(&x["quoteVolume"]), x["symbol"].as_str().filter(|s| s.ends_with("USDT"))?.to_string()))).collect();
+        .filter_map(|x| Some((depth::num(&x["quoteVolume"]), x["symbol"].as_str().filter(|s| split_listed(s, TAIL_CONCAT).is_some())?.to_string()))).collect();
     if syms.is_empty() { return; }
     syms.sort_by(|a, b| b.0.total_cmp(&a.0));
     let start = BIN_OI.lock().unwrap().0 % syms.len();
@@ -3343,10 +3567,15 @@ async fn shared(url: &'static str, max_age: i64, fetch: impl std::future::Future
 /// all-market mini ticker (changed symbols, 1/s, no weight) updates the same rows in place.
 fn mini_to_picker(tickers: &Mutex<Vec<Ticker>>, v: &serde_json::Value) {
     let num = depth::num;
-    let upd: HashMap<&str, &serde_json::Value> = v.as_array().into_iter().flatten()
-        .filter_map(|x| Some((x["s"].as_str()?.strip_suffix("USDT")?, x))).collect();
+    let upd: HashMap<(String, String), &serde_json::Value> = v.as_array().into_iter().flatten()
+        .filter_map(|x| {
+            let s = x["s"].as_str()?;
+            let (b, q) = split_listed(s, TAIL_CONCAT)?;
+            Some(((b.to_string(), q.to_string()), x))
+        }).collect();
     for t in tickers.lock().unwrap().iter_mut() {
-        let Some(x) = upd.get(t.base.as_str()) else { continue };
+        let q = if t.quote.is_empty() { "USDT" } else { t.quote.as_str() };
+        let Some(x) = upd.get(&(t.base.clone(), q.to_string())) else { continue };
         let (c, o) = (num(&x["c"]), num(&x["o"]));
         if c > 0.0 && o > 0.0 { t.last = c; t.chg_pct = (c / o - 1.0) * 100.0; t.high = num(&x["h"]); t.low = num(&x["l"]); }
     }

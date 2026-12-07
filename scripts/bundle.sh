@@ -7,9 +7,17 @@ cd "$(dirname "$0")/.."
 cargo build --release -p t1-ui --bin depth
 BIN=target/release/depth
 APP="${APP:-/Applications/Depth.app}"
+# rm -rf below: APP comes from the environment, so only ever delete a .app bundle, never / or $HOME
+case "$APP" in
+  *.app) ;;
+  *) echo "APP must end in .app: '$APP'" >&2; exit 1 ;;
+esac
+case "$APP" in
+  /|"$HOME") echo "refusing APP='$APP'" >&2; exit 1 ;;
+esac
 # the app was called Terminal One before: remove that copy so only one is installed
 [ "$APP" = "/Applications/Depth.app" ] && rm -rf "/Applications/Terminal One.app"
-rm -rf "$APP"
+rm -rf -- "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Depth"
 cp assets/icons/*.png "$APP/Contents/Resources/"

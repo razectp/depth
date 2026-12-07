@@ -71,13 +71,64 @@ impl Default for Picker {
     }
 }
 
-/// Search key: upper case, without "USDT" and "/".
-fn norm(q: &str) -> String { q.trim().to_uppercase().replace("USDT", "").replace('/', "") }
+/// Base text of a search or a stored name, and the quote when the text names USDT or USDC.
+/// A bare base (`btc`, a favorite saved as `BTC`) has no quote. The letters USDT are not stripped
+/// out of a USDC word, so `btcusdc` stays a USDC search.
+pub fn named_quote(word: &str) -> (String, Option<&'static str>) {
+    let raw = word.trim();
+    if let Some((b, q)) = raw.split_once('/') {
+        let q = q.trim();
+        if q.eq_ignore_ascii_case("USDC") { return (b.trim().to_uppercase(), Some("USDC")); }
+        if q.eq_ignore_ascii_case("USDT") { return (b.trim().to_uppercase(), Some("USDT")); }
+    }
+    let w = raw.to_uppercase();
+    if w == "USDC" { return (String::new(), Some("USDC")); }
+    if w == "USDT" { return (String::new(), Some("USDT")); }
+    if let Some(b) = w.strip_suffix("USDC").filter(|b| !b.is_empty()) { return (b.to_string(), Some("USDC")); }
+    if let Some(b) = w.strip_suffix("USDT").filter(|b| !b.is_empty()) { return (b.to_string(), Some("USDT")); }
+    (w, None)
+}
+
+/// The market a row, a command word, or a saved favorite names. A bare base is the USDT market.
+pub fn selected_pair(named: &str) -> (String, String) {
+    let (b, q) = named_quote(named);
+    (b, q.unwrap_or("USDT").to_string())
+}
+
+/// Favorites and recents: USDT stays the bare base written by older builds; USDC keeps its quote.
+pub fn fav_id(base: &str, quote: &str) -> String {
+    if quote.eq_ignore_ascii_case("USDC") { format!("{base}/USDC") } else { base.to_string() }
+}
+
+pub fn pair_label(base: &str, quote: &str) -> String {
+    let q = if quote.eq_ignore_ascii_case("USDC") { "USDC" } else { "USDT" };
+    format!("{}/{q}", depth::alias::display(base).0)
+}
+
+/// A chosen row applied to the pair on screen. The quote is always the one the choice named, so a
+/// base change does not put an explicit USDC pick back on USDT. `None` base means the base is unchanged.
+pub fn apply_pick(cur_base: &str, chosen_base: &str, chosen_quote: &str) -> (Option<String>, String) {
+    ((chosen_base != cur_base).then(|| chosen_base.to_string()), chosen_quote.to_string())
+}
+
+/// Quote after a navigation. `named` is set whenever the action named a quote (a row, a word, Back,
+/// a position), including when that quote is already on screen. A base change with no named quote
+/// returns to USDT; staying on the same base without a name keeps the current quote.
+pub fn resolve_quote(current: &str, named: Option<&str>, base_changes: bool) -> String {
+    match named {
+        Some(q) if q.eq_ignore_ascii_case("USDC") => "USDC".into(),
+        Some(_) => "USDT".into(),
+        None if base_changes => "USDT".into(),
+        None => if current.eq_ignore_ascii_case("USDC") { "USDC".into() } else { "USDT".into() },
+    }
+}
+
+fn row_id(t: &Ticker) -> String { fav_id(&t.base, &t.quote) }
 
 /// Rows for a query: matches only (favorites only when asked and not searching), in the category,
 /// column sort, then ranked exact > prefix > contains (a stable sort keeps the column order within each rank).
 fn rank<'a>(tickers: &'a [Ticker], query: &str, favs: Option<&[String]>, cat: Option<Cat>, sort: (Col, bool)) -> Vec<&'a Ticker> {
-    let q = norm(query);
+    let (q, quote) = named_quote(query);
     // best of the base, its real ticker and company name and its other-venue names (BB finds BBX,
     // GOLD finds XAU, APPLE finds AAPL); 3 = no match
     let m = |b: &str| if q.is_empty() || b == q { 0 } else if b.starts_with(&q) { 1 } else if b.contains(&q) { 2 } else { 3 };
@@ -85,9 +136,11 @@ fn rank<'a>(tickers: &'a [Ticker], query: &str, favs: Option<&[String]>, cat: Op
         let (tick, name, _) = alias::display(&t.base);
         alias::synonyms(&t.base).map(m).fold(m(&t.base).min(m(tick)).min(name.map_or(3, |n| m(&n.to_uppercase()))), u8::min)
     };
+    let searching = !q.is_empty() || quote.is_some();
     let mut rows: Vec<&Ticker> = tickers.iter()
+        .filter(|t| quote.is_none_or(|qq| t.quote.eq_ignore_ascii_case(qq) || (qq == "USDT" && t.quote.is_empty())))
         .filter(|t| cat.is_none_or(|c| alias::display(&t.base).2 == c))
-        .filter(|t| r(t) < 3 && (!q.is_empty() || favs.is_none_or(|f| f.contains(&t.base)))).collect();
+        .filter(|t| r(t) < 3 && (searching || favs.is_none_or(|f| f.iter().any(|id| id == &row_id(t))))).collect();
     rows.sort_by(|a, b| {
         let o = match sort.0 { Col::Pair => a.base.cmp(&b.base), Col::Last => a.last.total_cmp(&b.last), Col::Chg => a.chg_pct.total_cmp(&b.chg_pct), Col::Vol => a.quote_vol.total_cmp(&b.quote_vol),
             Col::Oi => a.oi_usd.total_cmp(&b.oi_usd), Col::Fund => a.funding_h.unwrap_or(f64::MIN).total_cmp(&b.funding_h.unwrap_or(f64::MIN)) };
@@ -98,35 +151,36 @@ fn rank<'a>(tickers: &'a [Ticker], query: &str, favs: Option<&[String]>, cat: Op
 }
 
 impl Picker {
-    fn toggle_fav(&mut self, b: &str) {
-        if let Some(i) = self.favs.iter().position(|f| f == b) { self.favs.remove(i); } else { self.favs.push(b.to_string()); }
+    fn toggle_fav(&mut self, id: &str) {
+        if let Some(i) = self.favs.iter().position(|f| f == id) { self.favs.remove(i); } else { self.favs.push(id.to_string()); }
         store("favorites.txt", &self.favs);
     }
 
-    /// Remember a pair switch (current pair kept second).
-    fn opened(&mut self, b: &str, cur: &str) {
-        let mut r = vec![b.to_string()];
+    /// Remember a pair switch (current pair kept second). Ids are `fav_id` (bare base for USDT).
+    fn opened(&mut self, id: &str, cur: &str) {
+        let mut r = vec![id.to_string()];
         for x in std::iter::once(cur.to_string()).chain(self.recent.iter().cloned()) { if !r.contains(&x) { r.push(x); } }
         r.truncate(10);
         self.recent = r;
         store("recent.txt", &self.recent);
     }
 
-    /// Button showing the current pair (and the global shortcuts); returns a newly chosen base asset.
-    pub fn show(&mut self, ui: &mut Ui, base: &str, tickers: &[Ticker]) -> Option<String> {
-        let mut chosen: Option<String> = None;
+    /// Button showing the current pair (and the global shortcuts); returns the chosen base and quote.
+    pub fn show(&mut self, ui: &mut Ui, base: &str, quote: &str, tickers: &[Ticker]) -> Option<(String, String)> {
+        let mut chosen: Option<(String, String)> = None;
+        let here = fav_id(base, quote);
         // hotkeys (App::shortcuts): picker, previous / next favorite, star the current pair
         let hot = std::mem::take(&mut self.hot);
         let has = |a: Act| hot.contains(&a);
         let (k, prev, next, star) = (has(Act::Picker), has(Act::PrevFav), has(Act::NextFav), has(Act::Star));
-        if star { self.toggle_fav(base); }
+        if star { self.toggle_fav(&here); }
         if (prev || next) && !self.favs.is_empty() {
             let n = self.favs.len();
-            let i = self.favs.iter().position(|f| f == base).map_or(0, |i| (i + if next { 1 } else { n - 1 }) % n);
-            chosen = Some(self.favs[i].clone());
+            let i = self.favs.iter().position(|f| f == &here).map_or(0, |i| (i + if next { 1 } else { n - 1 }) % n);
+            chosen = Some(selected_pair(&self.favs[i]));
         }
 
-        let btn = pair_button(ui, base, self.open).on_hover_text(if self.keys[0].is_empty() { l("Choose pair").to_string() } else { format!("{} ({})", l("Choose pair"), self.keys[0]) });
+        let btn = pair_button(ui, base, quote, self.open).on_hover_text(if self.keys[0].is_empty() { l("Choose pair").to_string() } else { format!("{} ({})", l("Choose pair"), self.keys[0]) });
         if btn.clicked() || k { self.open = !self.open; }
         // opened by the button, the hotkey or T1_PICK
         let just_opened = self.open && !self.was_open;
@@ -134,11 +188,11 @@ impl Picker {
         if just_opened {
             self.query.clear();
             self.seen_query.clear();
-            self.sel = Some(base.to_string());
+            self.sel = Some(here.clone());
             self.scroll_to = None;
         }
         if !self.open {
-            if let Some(b) = &chosen { let b = b.clone(); self.opened(&b, base); }
+            if let Some((b, q)) = &chosen { let id = fav_id(b, q); self.opened(&id, &here); }
             return chosen;
         }
 
@@ -163,7 +217,8 @@ impl Picker {
                     .font(prop_m(14.0)).text_color(fg_strong()).vertical_align(egui::Align::Center));
             // focus once when opened; re-requesting every frame fights row clicks and forces a repaint every frame
             if just_opened { q.request_focus(); }
-            let searching = !norm(&self.query).is_empty();
+            let (qbase, qquote) = named_quote(&self.query);
+            let searching = !qbase.is_empty() || qquote.is_some();
 
             // Favorites / All (ignored while searching), Tickers / Names
             ui.horizontal(|ui| {
@@ -183,33 +238,34 @@ impl Picker {
             if let Some(j) = top::pills(ui, "pick_cat", &labels, ci, 24.0, 12.5) { self.cat = CATS[j].0; self.scroll_to = Some(0); }
 
             // recently opened pairs
-            let recent: Vec<String> = self.recent.iter().filter(|b| b.as_str() != base).take(8).cloned().collect();
+            let recent: Vec<String> = self.recent.iter().filter(|b| b.as_str() != here).take(8).cloned().collect();
             if !recent.is_empty() && !searching {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(l("Recent").to_uppercase()).font(prop_s(10.5)).color(dim()).extra_letter_spacing(0.6));
-                    for b in &recent {
-                        let g = ui.painter().layout_no_wrap(alias::display(b).0.to_string(), prop_m(12.0), fg());
+                    for id in &recent {
+                        let (b, q) = selected_pair(id);
+                        let g = ui.painter().layout_no_wrap(pair_label(&b, &q), prop_m(12.0), fg());
                         let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 32.0, kit::H_SM), Sense::click());
                         let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered(), 0.1);
                         ui.painter().rect(r, kit::rad(), lerp(panel2(), hl(), hv), egui::Stroke::new(1.0, lerp(line(), edge(), hv)), egui::StrokeKind::Inside);
-                        coin_icon(ui, b, Rect::from_center_size(pos2(r.left() + 13.0, r.center().y), vec2(14.0, 14.0)));
+                        coin_icon(ui, &b, Rect::from_center_size(pos2(r.left() + 13.0, r.center().y), vec2(14.0, 14.0)));
                         ui.painter().galley(pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, fg());
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { chosen = Some(b.clone()); }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { chosen = Some((b, q)); }
                     }
                 });
             }
 
             let rows = rank(tickers, &self.query, self.favs_only.then_some(self.favs.as_slice()), self.cat, self.sort);
-            if self.query != self.seen_query { self.seen_query = self.query.clone(); self.sel = rows.first().map(|t| t.base.clone()); self.scroll_to = Some(0); }
+            if self.query != self.seen_query { self.seen_query = self.query.clone(); self.sel = rows.first().map(|t| row_id(t)); self.scroll_to = Some(0); }
             if (down || up_k) && !rows.is_empty() {
-                let i = self.sel.as_ref().and_then(|s| rows.iter().position(|t| &t.base == s));
+                let i = self.sel.as_ref().and_then(|s| rows.iter().position(|t| &row_id(t) == s));
                 let j = match (i, down) { (Some(i), true) => (i + 1).min(rows.len() - 1), (Some(i), false) => i.saturating_sub(1), (None, true) => 0, (None, false) => rows.len() - 1 };
-                self.sel = Some(rows[j].base.clone());
+                self.sel = Some(row_id(rows[j]));
                 self.scroll_to = Some(j);
             }
             if enter {
-                chosen = self.sel.as_ref().and_then(|s| rows.iter().find(|t| &t.base == s)).or(rows.first()).map(|t| t.base.clone());
+                chosen = self.sel.as_ref().and_then(|s| rows.iter().find(|t| &row_id(t) == s)).or(rows.first()).map(|t| (t.base.clone(), if t.quote.eq_ignore_ascii_case("USDC") { "USDC".into() } else { "USDT".into() }));
             }
 
             // column headers, 11 medium grey (click sorts; again reverses)
@@ -253,7 +309,7 @@ impl Picker {
             let out = sa.show_rows(ui, ROW_H, rows.len(), |ui, range| {
                 for (i, t) in range.clone().zip(&rows[range]) {
                     let (rect, resp) = ui.allocate_exact_size(vec2(W, ROW_H), Sense::click());
-                    let sel = self.sel.as_deref() == Some(t.base.as_str());
+                    let sel = self.sel.as_deref() == Some(row_id(t).as_str());
                     let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered(), 0.1);
                     if sel { ui.painter().rect_filled(rect, kit::rad(), hl()); } else if hv > 0.0 { ui.painter().rect_filled(rect, kit::rad(), hl().gamma_multiply(0.6 * hv)); }
                     let y = rect.center().y;
@@ -261,11 +317,11 @@ impl Picker {
                     coin_icon(ui, &t.base, Rect::from_center_size(pos2(rect.left() + 40.0, y), vec2(24.0, 24.0)));
                     let (tick, name, cat) = alias::display(&t.base);
                     // main line: ticker (or the company name), the sub line: venue logos and the other one
-                    let (main, sub) = match name { Some(n) if names => (n.to_string(), tick), _ => (format!("{tick}/USDT"), name.unwrap_or("")) };
+                    let (main, sub) = match name { Some(n) if names => (n.to_string(), tick), _ => (pair_label(&t.base, &t.quote), name.unwrap_or("")) };
                     let p = ui.painter().with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.left() + X_LAST - 110.0, rect.bottom())).intersect(ui.clip_rect()));
                     let (x0, y1, y2) = (rect.left() + X_PAIR, y - 8.0, y + 9.0);
                     let mx = p.text(pos2(x0, y1), Align2::LEFT_CENTER, &main, prop_m(13.0), if sel { fg_strong() } else { fg() }).right();
-                    let mx = if t.base == base { check(&p, pos2(mx + 10.0, y1), accent()); mx + 20.0 } else { mx };
+                    let mx = if row_id(t) == here { check(&p, pos2(mx + 10.0, y1), accent()); mx + 20.0 } else { mx };
                     // non-crypto markets carry their category, so a stock never passes for the same-name coin
                     let tag = match cat { Cat::Crypto => None, Cat::Stock => Some("Stock"), Cat::Etf => Some("ETF"), Cat::Commodity => Some("Commodity"), Cat::Fx => Some("FX"), Cat::PreIpo => Some("Pre-IPO") };
                     if let Some(tag) = tag {
@@ -290,12 +346,12 @@ impl Picker {
                         }
                         None => { p.text(pos2(rect.left() + X_FUND, y), Align2::RIGHT_CENTER, "—", mono(12.5), dim()); }
                     }
-                    let fav = self.favs.contains(&t.base);
+                    let fav = self.favs.iter().any(|f| f == &row_id(t));
                     let star = Rect::from_center_size(pos2(rect.right() - 22.0, y), vec2(24.0, 24.0));
                     let star_hover = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| star.contains(p));
                     ui.painter().text(star.center(), Align2::CENTER_CENTER, if fav { "★" } else { "☆" }, prop(15.0), if fav { WARN } else if star_hover { fg() } else { dim() });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        if star_hover { toggle = Some(t.base.clone()); } else { chosen = Some(t.base.clone()); }
+                        if star_hover { toggle = Some(row_id(t)); } else { chosen = Some((t.base.clone(), if t.quote.eq_ignore_ascii_case("USDC") { "USDC".into() } else { "USDT".into() })); }
                     }
                 }
             });
@@ -309,14 +365,14 @@ impl Picker {
         });
         // close on choice, Escape or a click outside the sheet
         if chosen.is_some() || m.should_close() { self.open = false; self.was_open = false; }
-        if let Some(b) = &chosen { let b = b.clone(); self.opened(&b, base); }
+        if let Some((b, q)) = &chosen { let id = fav_id(b, q); self.opened(&id, &here); }
         chosen
     }
 }
 
 /// The title bar's pair button: 30 px, outlined; coin icon, "BTC/USDT" 14 semibold, chevron.
-fn pair_button(ui: &mut Ui, base: &str, open: bool) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(format!("{base}/USDT"), prop_s(14.0), fg_strong());
+fn pair_button(ui: &mut Ui, base: &str, quote: &str, open: bool) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(format!("{base}/{quote}"), prop_s(14.0), fg_strong());
     let (r, resp) = ui.allocate_exact_size(vec2(6.0 + 20.0 + 8.0 + g.size().x + 8.0 + 10.0 + 10.0, 30.0), Sense::click());
     let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() || open, 0.1);
     let p = ui.painter();
@@ -347,7 +403,8 @@ fn search_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tk(b: &str, v: f64) -> Ticker { Ticker { base: b.into(), last: 1.0, chg_pct: 0.0, quote_vol: v, high: 0.0, low: 0.0, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None } }
+    fn tk(b: &str, v: f64) -> Ticker { tkq(b, "USDT", v) }
+    fn tkq(b: &str, q: &str, v: f64) -> Ticker { Ticker { base: b.into(), quote: q.into(), last: 1.0, chg_pct: 0.0, quote_vol: v, high: 0.0, low: 0.0, base_vol: 0.0, per: vec![], oi_usd: 0.0, funding_h: None } }
 
     #[test]
     fn venues_switched_off() {
@@ -386,5 +443,36 @@ mod tests {
         assert_eq!(names(rank(&s, "blackberry", None, None, (Col::Vol, false))), "BBX");
         assert_eq!(names(rank(&s, "", None, Some(Cat::Stock), (Col::Vol, false))), "TSLA,AAPL,BBX");
         assert_eq!(names(rank(&s, "", None, Some(Cat::Crypto), (Col::Vol, false))), "BB");
+    }
+
+    #[test]
+    fn search_keeps_usdt_and_usdc_apart() {
+        let t = vec![tkq("BTC", "USDT", 10.0), tkq("BTC", "USDC", 4.0), tkq("ETH", "USDT", 8.0), tkq("ETH", "USDC", 2.0)];
+        let lab = |r: Vec<&Ticker>| r.iter().map(|t| pair_label(&t.base, &t.quote)).collect::<Vec<_>>().join(",");
+        assert_eq!(lab(rank(&t, "", None, None, (Col::Vol, false))), "BTC/USDT,ETH/USDT,BTC/USDC,ETH/USDC");
+        assert_eq!(lab(rank(&t, "btc", None, None, (Col::Vol, false))), "BTC/USDT,BTC/USDC");
+        assert_eq!(lab(rank(&t, "usdc", None, None, (Col::Vol, false))), "BTC/USDC,ETH/USDC");
+        assert_eq!(lab(rank(&t, "btcusdc", None, None, (Col::Vol, false))), "BTC/USDC");
+        assert_eq!(lab(rank(&t, "btc/usdc", None, None, (Col::Vol, false))), "BTC/USDC");
+        assert_eq!(lab(rank(&t, "btcusdt", None, None, (Col::Vol, false))), "BTC/USDT");
+        assert_eq!(lab(rank(&t, "btc/usdt", None, None, (Col::Vol, false))), "BTC/USDT");
+        let favs = vec!["BTC".to_string()];
+        assert_eq!(lab(rank(&t, "", Some(&favs), None, (Col::Vol, false))), "BTC/USDT");
+        assert_eq!(selected_pair("BTC"), ("BTC".into(), "USDT".into()));
+        assert_eq!(selected_pair("btc/usdc"), ("BTC".into(), "USDC".into()));
+        assert_eq!(selected_pair("BTCUSDC"), ("BTC".into(), "USDC".into()));
+        assert_eq!(apply_pick("BTC", "BTC", "USDC"), (None, "USDC".into()));
+        assert_eq!(apply_pick("ETH", "BTC", "USDC"), (Some("BTC".into()), "USDC".into()));
+        assert_eq!(apply_pick("BTC", "BTC", &selected_pair("btc").1), (None, "USDT".into()));
+    }
+
+    #[test]
+    fn explicit_usdc_survives_a_base_change() {
+        // the frame calls this: a named USDC quote is kept even when the screen is already USDC
+        assert_eq!(resolve_quote("USDC", Some("USDC"), true), "USDC");
+        assert_eq!(resolve_quote("USDT", Some("USDC"), true), "USDC");
+        // a base change that names no quote still returns to USDT
+        assert_eq!(resolve_quote("USDC", None, true), "USDT");
+        assert_eq!(resolve_quote("USDC", None, false), "USDC");
     }
 }

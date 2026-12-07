@@ -138,7 +138,12 @@ pub struct Sim {
 
 pub(crate) fn sign(s: Side) -> f64 { if s == Side::Buy { 1.0 } else { -1.0 } }
 pub(crate) fn opposite(s: Side) -> Side { if s == Side::Buy { Side::Sell } else { Side::Buy } }
-fn coin(symbol: &str) -> &str { symbol.strip_suffix("USDT").unwrap_or(symbol) }
+fn coin(symbol: &str) -> &str {
+    for q in ["USDT", "USDC"] {
+        if let Some(b) = symbol.strip_suffix(q).filter(|b| !b.is_empty()) { return b; }
+    }
+    symbol
+}
 
 fn kind_name(k: &Kind) -> &'static str {
     match k { Kind::Limit { .. } => "limit", Kind::Market => "market", Kind::Bbo { .. } => "bbo", Kind::Stop { .. } => "stop", Kind::Trailing { .. } => "trailing" }

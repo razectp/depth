@@ -8,11 +8,20 @@ use rquickjs::{Array, Context, Ctx, Function, Module, Object, Runtime, TypedArra
 
 /// One run (and one load) may take this long before QuickJS interrupts it: a script never freezes the chart.
 const BUDGET: Duration = Duration::from_millis(50);
+/// All the scripts of one frame together may take this long: past it the rest wait for the next
+/// frame (each still has its own interrupt, so one script cannot pass its share).
+const FRAME_BUDGET: Duration = Duration::from_millis(24);
 const MEM: usize = 64 << 20;
 /// Deep recursion throws in JS instead of overflowing the app's native stack.
 const STACK: usize = 512 << 10;
 /// Plots a script may return; more are an error, not a frozen chart.
 const MAX_PLOTS: usize = 16;
+/// A source bigger than this is refused unread: oxc parse / transform cannot be interrupted.
+const MAX_SRC: u64 = 256 << 10;
+/// Script outputs kept across (script, chart) pairs; the oldest go first.
+const MAX_CACHE: usize = 32;
+/// QuickJS runtimes kept loaded; a script not run recently is unloaded and compiled again when used.
+const MAX_RT: usize = 8;
 /// The forming bar re-runs the scripts at most this often; a new bar runs them at once.
 const LIVE_EVERY: Duration = Duration::from_secs(1);
 const SCAN_EVERY: Duration = Duration::from_secs(1);
@@ -22,13 +31,15 @@ pub struct Plot { pub title: String, pub color: Option<String>, pub hist: bool, 
 /// A script's output for one chart: one value per chart bar in every plot.
 pub struct Out { pub name: String, pub plots: Vec<Plot>, pub err: Option<String> }
 
-struct Script { mtime: SystemTime, ver: u64, name: String, js: Result<(Runtime, Context), String>, deadline: Arc<Mutex<Instant>> }
+struct Script { mtime: SystemTime, ver: u64, name: String, path: PathBuf, used: Instant, js: Option<Result<(Runtime, Context), String>>, deadline: Arc<Mutex<Instant>> }
 
 #[derive(Default)]
 struct Engine {
     scripts: HashMap<String, Script>,
     scanned: Option<Instant>,
     ver: u64,
+    /// end of this frame's script time (`begin_frame`), shared by every chart in it
+    frame: Option<Instant>,
     /// (script, chart key) -> (script ver, bars signature, run at, output)
     cache: HashMap<(String, String), (u64, (usize, i64, i64), u64, Instant, Arc<Out>)>,
 }
@@ -63,11 +74,14 @@ pub fn list() -> Vec<(String, String, Option<String>)> {
         e.scan();
         // a load error, else the last run's (a script can compile and still throw on the chart's data)
         let ran = |k: &str| e.cache.iter().filter(|((s, _), _)| s == k).max_by_key(|(_, c)| c.3).and_then(|(_, c)| c.4.err.clone());
-        let mut v: Vec<_> = e.scripts.iter().map(|(k, s)| (k.clone(), s.name.clone(), s.js.as_ref().err().cloned().or_else(|| ran(k)))).collect();
+        let mut v: Vec<_> = e.scripts.iter().map(|(k, s)| (k.clone(), s.name.clone(), s.js.as_ref().and_then(|j| j.as_ref().err().cloned()).or_else(|| ran(k)))).collect();
         v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
         v
     })
 }
+
+/// Starts a frame's script budget: every `run` in it shares one deadline.
+pub fn begin_frame() { ENGINE.with_borrow_mut(|e| e.frame = Some(Instant::now() + FRAME_BUDGET)); }
 
 /// Script `stem` over `bars` (the chart's, oldest first); `key` names the chart's data (base, interval, source, market)
 /// so the same bars are not recomputed every frame. None when the file is gone.
@@ -75,25 +89,46 @@ pub fn run(stem: &str, key: &str, bars: &[Bar]) -> Option<Arc<Out>> {
     if !on() { return None; }
     ENGINE.with_borrow_mut(|e| {
         e.scan();
-        let s = e.scripts.get(stem)?;
         let (Some(first), Some(last)) = (bars.first(), bars.last()) else { return None };
         let sig = (bars.len(), first.t, last.t);
         let live = last.c.to_bits() ^ last.vol.to_bits() ^ last.flow.ofi.to_bits();
         let ck = (stem.to_string(), key.to_string());
-        if let Some((ver, sg, lv, at, out)) = e.cache.get(&ck) {
-            if *ver == s.ver && *sg == sig && (*lv == live || at.elapsed() < LIVE_EVERY) { return Some(out.clone()); }
+        let ver = e.scripts.get(stem)?.ver;
+        if let Some((v, sg, lv, at, out)) = e.cache.get(&ck) {
+            if *v == ver && *sg == sig && (*lv == live || at.elapsed() < LIVE_EVERY) { return Some(out.clone()); }
         }
-        let out = Arc::new(match &s.js {
+        // what is left of this frame's budget (a run outside a frame gets the whole script budget)
+        let left = |e: &Engine| e.frame.map_or(BUDGET, |f| f.saturating_duration_since(Instant::now())).min(BUDGET);
+        let name = e.scripts.get(stem)?.name.clone();
+        let deadline = e.scripts.get(stem)?.deadline.clone();
+        let budget = left(e);
+        if budget.is_zero() {
+            // no time left this frame: the pane keeps its title and draws nothing until the next
+            return Some(Arc::new(Out { name, plots: vec![], err: None }));
+        }
+        // an unloaded runtime (too many scripts) is compiled again on use, inside the same budget
+        if e.scripts.get(stem).is_some_and(|s| s.js.is_none()) {
+            *deadline.lock().unwrap() = Instant::now() + budget;
+            e.reload(stem);
+        }
+        let spare = left(e);
+        if spare.is_zero() { return Some(Arc::new(Out { name, plots: vec![], err: None })); }
+        let s = e.scripts.get_mut(stem)?;
+        *s.deadline.lock().unwrap() = Instant::now() + spare;
+        let Some(js) = s.js.as_ref() else { return None };
+        let out = Arc::new(match js {
             Err(err) => Out { name: s.name.clone(), plots: vec![], err: Some(err.clone()) },
             Ok((_, ctx)) => {
-                *s.deadline.lock().unwrap() = Instant::now() + BUDGET;
                 match ctx.with(|ctx| call(&ctx, bars).map_err(|x| describe(&ctx, x))) {
                     Ok(plots) => Out { name: s.name.clone(), plots, err: None },
                     Err(err) => Out { name: s.name.clone(), plots: vec![], err: Some(err) },
                 }
             }
         });
-        e.cache.insert(ck, (s.ver, sig, live, Instant::now(), out.clone()));
+        let ver = s.ver;
+        s.used = Instant::now();
+        e.cache.insert(ck, (ver, sig, live, Instant::now(), out.clone()));
+        e.prune_cache();
         Some(out)
     })
 }
@@ -117,33 +152,76 @@ impl Engine {
         }
         self.scripts.retain(|k, _| seen.contains(k));
         self.cache.retain(|(k, _), _| seen.contains(k));
+        self.cap_runtimes();
+    }
+
+    /// Compiles one unloaded script again (lazily: only `MAX_RT` runtimes stay loaded).
+    fn reload(&mut self, stem: &str) {
+        let Some(s) = self.scripts.get(stem) else { return };
+        let (path, deadline) = (s.path.clone(), s.deadline.clone());
+        let (name, js) = compile(&path, stem, &deadline);
+        if let Some(s) = self.scripts.get_mut(stem) { s.name = name; s.js = Some(js); s.used = Instant::now(); }
+        self.cap_runtimes();
+    }
+
+    /// Unloads the least recently used runtimes past `MAX_RT` (each keeps its JS heap). Only idle
+    /// ones go: evicting a script that runs every frame would just recompile it next frame.
+    fn cap_runtimes(&mut self) {
+        let mut loaded: Vec<(Instant, String)> = self.scripts.iter().filter(|(_, s)| s.js.as_ref().is_some_and(|j| j.is_ok()))
+            .map(|(k, s)| (s.used, k.clone())).collect();
+        if loaded.len() <= MAX_RT { return; }
+        loaded.sort_by_key(|x| x.0);
+        let now = Instant::now();
+        let over = loaded.len() - MAX_RT;
+        for (at, k) in loaded.drain(..over) {
+            if now.saturating_duration_since(at) < Duration::from_secs(5) { continue; }
+            if let Some(s) = self.scripts.get_mut(&k) { s.js = None; }
+        }
+    }
+
+    /// Drops the oldest outputs past `MAX_CACHE` (each holds up to 16 plots x the bars).
+    fn prune_cache(&mut self) {
+        while self.cache.len() > MAX_CACHE {
+            let Some(k) = self.cache.iter().min_by_key(|(_, v)| v.3).map(|(k, _)| k.clone()) else { break };
+            self.cache.remove(&k);
+        }
     }
 }
 
 fn load(path: &Path, stem: &str, mtime: SystemTime, ver: u64) -> Script {
     let deadline = Arc::new(Mutex::new(Instant::now() + BUDGET));
+    let (name, js) = compile(path, stem, &deadline);
+    Script { mtime, ver, name, path: path.to_path_buf(), used: Instant::now(), js: Some(js), deadline }
+}
+
+/// Reads and compiles one script. A file past `MAX_SRC` is refused before it is read (oxc parse /
+/// transform has no deadline, so size is its only bound); running the module keeps the interrupt.
+fn compile(path: &Path, stem: &str, deadline: &Arc<Mutex<Instant>>) -> (String, Result<(Runtime, Context), String>) {
     let mut name = stem.to_string();
-    let js = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|src| strip(&src, path)).and_then(|js| {
-        let rt = Runtime::new().map_err(|e| e.to_string())?;
-        rt.set_memory_limit(MEM);
-        rt.set_max_stack_size(STACK);
-        let d = deadline.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > *d.lock().unwrap())));
-        let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
-        ctx.with(|ctx| {
-            let r = (|| -> rquickjs::Result<Option<String>> {
-                ctx.eval::<(), _>(PRELUDE)?;
-                let (m, p) = Module::declare(ctx.clone(), stem, js)?.eval()?;
-                p.finish::<()>()?;
-                let ns = m.namespace()?;
-                let f: Function = ns.get("default")?;
-                ctx.globals().set("__main", f)?;
-                Ok(ns.get::<_, Option<Object>>("meta")?.and_then(|m| m.get::<_, Option<String>>("name").ok().flatten()))
-            })();
-            r.map_err(|x| describe(&ctx, x))
-        }).map(|n| { if let Some(n) = n { name = n; } (rt, ctx) })
-    });
-    Script { mtime, ver, name, js, deadline }
+    let js = std::fs::metadata(path).map_err(|e| e.to_string())
+        .and_then(|m| if m.len() > MAX_SRC { Err(format!("{}: {:.0} KB, over the {} KB script limit", path.display(), m.len() as f64 / 1024.0, MAX_SRC / 1024)) } else { std::fs::read_to_string(path).map_err(|e| e.to_string()) })
+        .and_then(|src| strip(&src, path))
+        .and_then(|js| {
+            let rt = Runtime::new().map_err(|e| e.to_string())?;
+            rt.set_memory_limit(MEM);
+            rt.set_max_stack_size(STACK);
+            let d = deadline.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > *d.lock().unwrap())));
+            let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+            ctx.with(|ctx| {
+                let r = (|| -> rquickjs::Result<Option<String>> {
+                    ctx.eval::<(), _>(PRELUDE)?;
+                    let (m, p) = Module::declare(ctx.clone(), stem, js)?.eval()?;
+                    p.finish::<()>()?;
+                    let ns = m.namespace()?;
+                    let f: Function = ns.get("default")?;
+                    ctx.globals().set("__main", f)?;
+                    Ok(ns.get::<_, Option<Object>>("meta")?.and_then(|m| m.get::<_, Option<String>>("name").ok().flatten()))
+                })();
+                r.map_err(|x| describe(&ctx, x))
+            }).map(|n| { if let Some(n) = n { name = n; } (rt, ctx) })
+        });
+    (name, js)
 }
 
 /// TypeScript -> JavaScript: types stripped, nothing else lowered (QuickJS runs ES2023).
@@ -208,7 +286,7 @@ fn describe(ctx: &Ctx, e: rquickjs::Error) -> String {
         Some(x) => {
             let at = x.stack().and_then(|s| s.lines().find(|l| l.contains(':')).map(|l| l.trim().to_string()));
             let msg = x.message().unwrap_or_else(|| "error".into());
-            if msg == "interrupted" { return format!("stopped: over {} ms", BUDGET.as_millis()); }
+            if msg == "interrupted" { return "stopped: over its time budget".into(); }
             match at { Some(a) => format!("{msg} {a}"), None => msg }
         }
         None => format!("{:?}", v),
@@ -274,7 +352,7 @@ mod tests {
         std::fs::write(&p, src).unwrap();
         let s = load(&p, "x", SystemTime::UNIX_EPOCH, 1);
         let _ = std::fs::remove_dir_all(&d);
-        match &s.js {
+        match s.js.as_ref().unwrap() {
             Err(e) => Out { name: s.name.clone(), plots: vec![], err: Some(e.clone()) },
             Ok((_, ctx)) => {
                 *s.deadline.lock().unwrap() = Instant::now() + BUDGET;
@@ -350,5 +428,13 @@ mod tests {
         assert!(e.contains("nope") || e.contains("undefined"), "{e}");
         let e = eval("export default (d: Data => 1;", &bars(5)).err.unwrap();
         assert!(e.contains("line 1"), "{e}");
+    }
+
+    #[test]
+    fn big_sources_are_refused_unread() {
+        // over MAX_SRC: refused before oxc parses it (parse has no deadline)
+        let src = format!("export default () => [];\n{}", "//".repeat(MAX_SRC as usize / 2));
+        let e = eval(&src, &bars(5)).err.unwrap();
+        assert!(e.contains("limit"), "{e}");
     }
 }

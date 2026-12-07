@@ -6,3 +6,11 @@
 /CLAUDE.md
 /dist/
 .playwright-mcp/
+# local secrets and runtime state
+.env*
+*.pem
+*.key
+*.p12
+secrets*
+*.db
+*.log

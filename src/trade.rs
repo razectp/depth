@@ -3,8 +3,9 @@
 //! futures, OKX, Bitget, Gate, Kraken Futures, Hyperliquid, Lighter), all behind the same functions.
 //! Public API always uses unified symbols ("BTCUSDT") and base-unit
 //! sizes; each venue module maps to its native symbol / contracts.
-//! Keys live in the macOS Keychain (service "depth", accounts "<venue>-key" /
-//! "<venue>-secret"). `T1_TESTNET=1` switches the venues that have one to their testnet / demo hosts.
+//! Keys live in the OS secret store (macOS Keychain, Windows Credential Manager, libsecret;
+//! service "depth", accounts "<venue>-key" / "<venue>-secret"). `T1_TESTNET=1` switches the
+//! venues that have one to their testnet / demo hosts.
 //!
 //! Prices and sizes are always sent as strings rounded to the instrument's tick / step, never as
 //! raw f64 formatting.
@@ -40,7 +41,7 @@ pub const TRADABLE: [Exchange; 8] = [Exchange::Bybit, Exchange::Binance, Exchang
 /// unit-tested only: the order confirmation warns until they are verified.
 pub const VERIFIED: [Exchange; 2] = [Exchange::Bybit, Exchange::Binance];
 
-/// API credentials from the Keychain. `extra` is the third secret some venues need:
+/// API credentials from the OS secret store. `extra` is the third secret some venues need:
 /// OKX / Bitget passphrase; Hyperliquid: key = account (main wallet) address, secret = API
 /// (agent) wallet private key; Lighter: key = "<account_index>:<api_key_index>", secret = API key.
 #[derive(Clone)]
@@ -62,6 +63,17 @@ pub const NO_DEMO_OPTIONS: &str = "options are not simulated in demo";
 
 impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Keys({}…)", &self.key[..self.key.len().min(4)]) }
+}
+
+impl Drop for Keys {
+    /// The credentials are copied around the process: clear each copy when its last owner goes.
+    /// zeroize writes through volatile stores, so the compiler cannot elide the wipe.
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+        self.secret.zeroize();
+        self.extra.zeroize();
+    }
 }
 
 fn venue(ex: Exchange) -> &'static str {
@@ -126,11 +138,23 @@ pub fn key_fields(ex: Exchange) -> (&'static str, &'static str, Option<&'static 
 /// Shell command that stores a key for `ex` (shown in the UI when keys are missing).
 pub fn keychain_hint(ex: Exchange) -> String {
     let suffix = if testnet() { "-testnet" } else { "" };
-    // a bare trailing -w makes `security` prompt, so the secret never lands in shell history
-    let mut s = format!("security add-generic-password -U -s depth -a {v}-key{suffix} -w\nsecurity add-generic-password -U -s depth -a {v}-secret{suffix} -w", v = venue(ex));
-    if needs_extra(ex) { s += &format!("\nsecurity add-generic-password -U -s depth -a {}-passphrase{suffix} -w", venue(ex)); }
-    s
+    let mut accounts = vec![format!("{}-key{suffix}", venue(ex)), format!("{}-secret{suffix}", venue(ex))];
+    if needs_extra(ex) { accounts.push(format!("{}-passphrase{suffix}", venue(ex))); }
+    accounts.iter().map(|a| hint_cmd(a)).collect::<Vec<_>>().join("\n")
 }
+
+/// One secret-store command for `account`, for the store `sys` uses on this platform. The value is
+/// prompted for or read from stdin, never put on the command line (shell history / `ps`).
+#[cfg(target_os = "macos")]
+fn hint_cmd(account: &str) -> String { format!("security add-generic-password -U -s depth -a {account} -w") }
+
+/// Credential Manager target "depth:<account>" (as sys writes it); cmdkey prompts for the secret.
+#[cfg(windows)]
+fn hint_cmd(account: &str) -> String { format!("cmdkey /generic:depth:{account} /user:{account}") }
+
+/// libsecret reads the secret from stdin.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn hint_cmd(account: &str) -> String { format!("secret-tool store --label \"depth {account}\" service depth account {account}") }
 
 pub fn hmac_hex(secret: &str, msg: &str) -> String {
     let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
@@ -268,8 +292,11 @@ fn side_str(ex: Exchange, s: Side) -> &'static str {
     match (ex, s) { (Exchange::Binance, Side::Buy) => "BUY", (Exchange::Binance, Side::Sell) => "SELL", (_, Side::Buy) => "Buy", (_, Side::Sell) => "Sell" }
 }
 
+/// `BASE` + `QUOTE`, the native linear symbol ("BTC" + "USDC" -> "BTCUSDC").
+pub fn quoted(base: &str, quote: &str) -> String { format!("{}{}", base.to_uppercase(), quote.to_uppercase()) }
+
 /// Native perp symbol for a base asset on a tradable venue (both use BASEUSDT).
-pub fn symbol(base: &str) -> String { format!("{}USDT", base.to_uppercase()) }
+pub fn symbol(base: &str) -> String { quoted(base, "USDT") }
 
 /// Receive windows: reads tolerate a slow proxy hop; orders and cancels keep the venue
 /// default so an order stuck in transit for seconds is rejected rather than filled late.
@@ -285,6 +312,19 @@ fn z(v: &Value) -> f64 { crate::opt_num(v).unwrap_or(0.0) }
 
 /// A venue's client order id field: None when absent or empty.
 fn opt_id(v: &Value) -> Option<String> { v.as_str().filter(|s| !s.is_empty()).map(String::from) }
+
+/// The first 200 characters of a response body for an error message: never splits a UTF-8 char.
+pub(crate) fn snippet(s: &str) -> String { s.chars().take(200).collect() }
+
+/// An order id from a venue answer (string or number): a 2xx without one is an error, and it is an
+/// unknown outcome (the order may exist) rather than a success with a "null" id.
+pub(crate) fn order_id(v: &Value, field: &str) -> Result<String> {
+    match &v[field] {
+        Value::String(s) if !s.is_empty() => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        other => bail!("no {field} in the answer: HTTP 2xx: {other}"),
+    }
+}
 
 /// Rows of a paged REST listing. `fetch(cursor)` returns one page and the cursor of the next one
 /// (None on the last page; the first call gets None). Stops after `max` pages or when a cursor
@@ -326,18 +366,40 @@ pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
 }
 
 /// Order params with price/size rounded to the rules; rejects sizes below the venue minimum.
+/// Non-finite sizes / prices and rules without a positive tick / step are refused here, before a
+/// venue divides by them; limit prices go to the passive side of the tick (`opt_px`: a buy never
+/// pays above its price, a sell never takes below it).
 pub fn checked(req: &OrderReq, r: &Rules, ref_px: f64) -> Result<(String, Option<String>)> {
+    checked_at(req, r, ref_px, req.side())
+}
+
+/// `checked` with the side the order really goes on: the same as `req.side()` when placing;
+/// `amend_checked` passes its resting row's side (a close flips `req.side()`).
+fn checked_at(req: &OrderReq, r: &Rules, ref_px: f64, side: Side) -> Result<(String, Option<String>)> {
+    if !(r.tick.is_finite() && r.tick > 0.0 && r.step.is_finite() && r.step > 0.0 && r.min_qty.is_finite() && r.min_notional.is_finite()) {
+        bail!("invalid trading rules for {}", req.symbol);
+    }
+    if !(req.qty.is_finite() && req.qty > 0.0) { bail!("invalid size {}", req.qty); }
     let qty = fmt_step(req.qty, r.step, true);
     let q: f64 = qty.parse()?;
     if q < r.min_qty || q <= 0.0 { bail!("size {q} below minimum {}", r.min_qty); }
     let px = match req.kind {
-        Kind::Limit { price, .. } | Kind::Stop { limit: Some(price), .. } => Some(fmt_step(price, r.tick, false)),
+        Kind::Limit { price, .. } | Kind::Stop { limit: Some(price), .. } => {
+            if !(price.is_finite() && price > 0.0) { bail!("invalid price {price}"); }
+            let s = opt_px(price, r.tick, side);
+            if !s.parse::<f64>().is_ok_and(|p| p > 0.0) { bail!("invalid price {price} (below one tick {})", r.tick); }
+            Some(s)
+        }
         Kind::Market | Kind::Bbo { .. } | Kind::Stop { limit: None, .. } | Kind::Trailing { .. } => None,
     };
     if let Kind::Stop { trigger, .. } = req.kind { if !(trigger > 0.0 && trigger.is_finite()) { bail!("invalid trigger price {trigger}"); } }
     if let Kind::Trailing { callback_pct, .. } = req.kind { if !(0.1..=10.0).contains(&callback_pct) { bail!("trailing callback must be 0.1% to 10%, got {callback_pct}%"); } }
-    let notional = q * px.as_deref().and_then(|p| p.parse().ok()).unwrap_or(ref_px);
-    if !req.close && r.min_notional > 0.0 && notional < r.min_notional { bail!("notional {notional:.2} below minimum {}", r.min_notional); }
+    if !req.close && r.min_notional > 0.0 {
+        let mark = px.as_deref().and_then(|p| p.parse().ok()).unwrap_or(ref_px);
+        if !(mark.is_finite() && mark > 0.0) { bail!("no reference price for the minimum notional"); }
+        let notional = q * mark;
+        if notional < r.min_notional { bail!("notional {notional:.2} below minimum {}", r.min_notional); }
+    }
     Ok((qty, px))
 }
 
@@ -359,6 +421,9 @@ pub async fn place_twap(ex: Exchange, k: &Keys, req: &OrderReq, r: &Rules, ref_p
     if k.demo { bail!("demo: venue-run TWAP is not simulated; the client-side TWAP works"); }
     let Some((lo, hi)) = native_twap(ex) else { bail!("{ex:?} has no native TWAP") };
     if !(lo..=hi).contains(&minutes) { bail!("{ex:?}: TWAP duration must be {lo} to {hi} minutes"); }
+    if !(r.step.is_finite() && r.step > 0.0 && r.tick.is_finite() && r.tick > 0.0) { bail!("invalid trading rules for {}", req.symbol); }
+    if !(req.qty.is_finite() && req.qty > 0.0) { bail!("invalid size {}", req.qty); }
+    if let Some(l) = limit { if !(l.is_finite() && l > 0.0) { bail!("invalid limit price {l}"); } }
     match ex {
         Exchange::Binance => binance::place_twap(k, req, r, ref_px, mode, minutes, limit).await,
         Exchange::Hyperliquid => hyperliquid::place_twap(k, req, minutes, randomize).await,
@@ -578,6 +643,8 @@ fn opt_px(price: f64, tick: f64, side: Side) -> String {
 #[allow(clippy::too_many_arguments)]
 pub async fn option_order(k: &Keys, ex: Exchange, symbol: &str, side: Side, qty: f64, price: f64, tif: Tif, reduce_only: bool, r: &Rules) -> Result<String> {
     if k.demo { bail!("{NO_DEMO_OPTIONS}"); }
+    if !(r.tick.is_finite() && r.tick > 0.0 && r.step.is_finite() && r.step > 0.0) { bail!("invalid option rules for {symbol}"); }
+    if !(qty.is_finite() && qty > 0.0 && price.is_finite() && price > 0.0) { bail!("invalid size {qty} or price {price}"); }
     let q = fmt_step(qty, r.step, true);
     if q.parse::<f64>().unwrap_or(0.0) < r.min_qty.max(1e-12) { bail!("size {qty} below minimum {}", r.min_qty); }
     // Deribit's tick grows above a price (0.0005 from 0.005 BTC)
@@ -664,11 +731,11 @@ pub fn amend_checked(o: &OpenOrder, price: f64, qty: f64, r: &Rules) -> Result<(
     if !(r.tick > 0.0 && r.step > 0.0) { bail!("no trading rules for {}", o.symbol); }
     if !(price > 0.0 && price.is_finite() && qty > 0.0 && qty.is_finite()) { bail!("invalid price {price} or size {qty}"); }
     let req = OrderReq { symbol: o.symbol.clone(), pos: o.side, close: o.closes(), kind: Kind::Limit { price, tif: Tif::Gtc }, qty, client_id: None, attach: None };
-    let (q, px) = checked(&req, r, price)?;
+    let (q, px) = checked_at(&req, r, price, o.side)?;
     let px = px.unwrap_or_default();
     if !px.parse::<f64>().is_ok_and(|p| p > 0.0) { bail!("invalid price {price}"); }
     if q.parse::<f64>()? <= o.filled + r.step * 0.5 { bail!("size {q} must stay above the {} already filled", o.filled); }
-    if px == fmt_step(o.price, r.tick, false) && q == fmt_step(o.qty, r.step, true) { bail!("nothing to change: same price and size"); }
+    if px == opt_px(o.price, r.tick, o.side) && q == fmt_step(o.qty, r.step, true) { bail!("nothing to change: same price and size"); }
     Ok((px, q))
 }
 
@@ -1285,6 +1352,47 @@ mod tests {
         assert!(checked(&req(0.0004), &r, 86000.0).is_err());
         let r2 = Rules { min_notional: 100.0, ..r };
         assert!(checked(&req(0.001), &r2, 86000.0).is_err());
+        // the price goes to the passive side: a buy floors, a sell ceils
+        assert_eq!(checked(&OrderReq { pos: Side::Sell, ..req(0.0019) }, &r, 86000.0).unwrap().1, Some("86000.1".into()));
+        assert_eq!(checked(&OrderReq { pos: Side::Buy, ..req(0.0019) }, &r, 86000.0).unwrap().1, Some("86000.0".into()));
+        // nothing non-finite or zero reaches a venue's division: size, price, rules, reference price
+        assert!(checked(&OrderReq { qty: f64::NAN, ..req(1.0) }, &r, 86000.0).is_err());
+        assert!(checked(&OrderReq { qty: f64::INFINITY, ..req(1.0) }, &r, 86000.0).is_err());
+        assert!(checked(&OrderReq { kind: Kind::Limit { price: f64::NAN, tif: Tif::Gtc }, ..req(1.0) }, &r, 86000.0).is_err());
+        assert!(checked(&OrderReq { kind: Kind::Limit { price: -1.0, tif: Tif::Gtc }, ..req(1.0) }, &r, 86000.0).is_err());
+        assert!(checked(&req(1.0), &Rules { step: 0.0, ..r }, 86000.0).is_err());
+        assert!(checked(&req(1.0), &Rules { tick: f64::NAN, ..r }, 86000.0).is_err());
+        assert!(checked(&OrderReq { kind: Kind::Market, ..req(1.0) }, &r, f64::NAN).is_err());
+        // a price that rounds to zero on the grid is refused, not sent as 0
+        assert!(checked(&OrderReq { kind: Kind::Limit { price: 0.04, tif: Tif::Gtc }, ..req(1.0) }, &r, 86000.0).unwrap_err().to_string().contains("below one tick"));
+        // a BBO / market order has no own price: the reference price is checked when it is used
+        assert!(checked(&OrderReq { kind: Kind::Market, ..req(1.0) }, &r2, 0.0).is_err());
+    }
+
+    #[test]
+    fn keychain_hint_names_every_secret() {
+        // one command per stored item, with the platform's own secret store
+        let h = keychain_hint(Exchange::Okx).replace("-testnet", "");
+        for a in ["okx-key", "okx-secret", "okx-passphrase"] { assert!(h.contains(a), "{h}"); }
+        assert!(!keychain_hint(Exchange::Bybit).contains("bybit-passphrase"));
+        #[cfg(target_os = "macos")]
+        assert!(h.contains("security add-generic-password"));
+        #[cfg(windows)]
+        assert!(h.contains("cmdkey"));
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert!(h.contains("secret-tool") && !h.contains("security add-generic-password"));
+    }
+
+    #[test]
+    fn snippets_and_order_ids() {
+        // never splits a UTF-8 char at the 200-character cut
+        assert_eq!(snippet(&"é".repeat(300)).chars().count(), 200);
+        assert_eq!(snippet("abc"), "abc");
+        assert_eq!(order_id(&json!({"orderId": 42}), "orderId").unwrap(), "42");
+        assert_eq!(order_id(&json!({"algoId": "7"}), "algoId").unwrap(), "7");
+        // a 2xx without an id is an unknown outcome (the order may exist), never a "null" id
+        let e = order_id(&json!({"orderId": null}), "orderId").unwrap_err();
+        assert!(e.to_string().contains("HTTP 2xx") && is_unknown_outcome(&e), "{e}");
     }
 
     #[test]

@@ -154,7 +154,7 @@ impl TradeView {
     /// Options-hedge dialog for one position (any venue), quotes from every option venue.
     pub fn insure_modal(&mut self, ctx: &egui::Context, a: &Agg, eng: &Engine) {
         let Some((ex, symbol)) = self.ins_pos.clone() else { return };
-        let base = symbol.strip_suffix("USDT").unwrap_or(&symbol).to_string();
+        let base = super::account::base_of(&symbol).to_string();
         let pos = eng.account.lock().unwrap().positions.iter().find(|p| p.ex == ex && p.symbol == symbol).cloned();
         // the position was closed meanwhile
         if pos.is_none() { self.ins_pos = None; return; }
@@ -171,7 +171,7 @@ impl TradeView {
     /// Position insurance (options hedge) for this symbol's position on the trade venue, collapsed
     /// by default: opening it is what subscribes the option chains.
     pub fn insurance_section(&mut self, ui: &mut Ui, a: &Agg, eng: &Engine, base: &str) {
-        let symbol = trade::symbol(base);
+        let symbol = trade::quoted(base, &eng.quote);
         let pos = eng.account.lock().unwrap().positions.iter().find(|p| p.ex == self.ex && p.symbol == symbol).cloned();
         kit::panel_frame(12).show(ui, |ui| {
             ui.set_width(ui.available_width());

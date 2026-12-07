@@ -69,19 +69,32 @@ troubleshooting) is in **[docs/GUIDE.md](docs/GUIDE.md)** ([中文](docs/GUIDE.z
 
 ## Security
 
-- API keys live in the macOS Keychain (service `depth`), never in files or process arguments.
+- API keys live in the system keychain (service `depth`) — macOS Keychain, Windows Credential Manager,
+  Linux Secret Service (`secret-tool` / libsecret) — never in files or process arguments.
 - Use read-only keys first; never enable withdrawal permission.
-- Every order goes through a confirmation sheet (configurable); destructive actions ask twice.
+- Every order goes through a confirmation sheet (configurable); the kill switch and market closes ask
+  once, each in its own dialog.
 
 ## Download
 
 Each [release](https://github.com/ChloePike/depth/releases) has macOS (Apple silicon), Windows x64 and
-Linux x64 builds. macOS builds are ad-hoc signed, not notarized: on first launch, right-click Depth.app
-and choose Open. Windows builds are unsigned.
+Linux x64 builds, plus `SHA256SUMS` for every file (`sha256sum -c SHA256SUMS`). macOS builds are ad-hoc
+signed, not notarized: on first launch, right-click Depth.app and choose Open. Windows builds are
+unsigned (SmartScreen asks once), Linux builds too. Signing and notarization need certificates the
+project does not have.
 
 ## Build
 
-Requirements: Rust (stable, edition 2024). The app bundle needs macOS 26; the binary builds on any OS.
+Requirements: Rust (edition 2024; CI builds with 1.100.0). The app bundle needs macOS 26; the binary builds on any OS.
+
+On Linux (Debian / Ubuntu) the GUI needs:
+
+```sh
+sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libx11-xcb-dev libudev-dev
+```
+
+Saving API keys on Linux also needs libsecret's `secret-tool` (`libsecret-tools`): without it a stored
+key reads as missing and saving fails with an error.
 
 ```sh
 scripts/bundle.sh                 # builds and installs /Applications/Depth.app (macOS)
