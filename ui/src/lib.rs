@@ -366,7 +366,7 @@ pub struct App {
     pub(crate) layout: String,
     cell: usize,
     others: Vec<(usize, chart::Chart)>,
-    /// the feeds of the symbols other cells pin (`chart::Chart::sym`), by base; the cell whose pair the
+    /// the feeds of the pairs other cells pin (`chart::Chart::sym` + `sym_quote`); the cell whose pair the
     /// picker is choosing (None: the active symbol)
     feeds: HashMap<String, engine::CellFeed>,
     pick_cell: Option<usize>,
@@ -415,6 +415,9 @@ fn layout_cells(layout: &str, r: egui::Rect) -> Vec<egui::Rect> {
 /// The market a cell pinned to another symbol shows in `mode`: the spot market for Spot and Margin, else the perp.
 fn cell_market(mode: Market) -> Market { if matches!(mode, Market::Spot | Market::Margin) { Market::Spot } else { Market::Perp } }
 
+/// Runtime feed identity. Base alone is not enough now that a cell may pin BTC/USDT and BTC/USDC.
+fn cell_feed_key(base: &str, quote: &str) -> String { format!("{}/{}", base.to_ascii_uppercase(), quote.to_ascii_uppercase()) }
+
 /// A pinned cell's actions: all dropped (no orders of its own symbol here) but its scroll-back requests, returned.
 fn cell_older(acts: &mut Vec<chart::ChartAct>) -> Vec<u32> {
     acts.drain(..).filter_map(|a| match a { chart::ChartAct::Older(tf) => Some(tf as u32), _ => None }).collect()
@@ -422,10 +425,15 @@ fn cell_older(acts: &mut Vec<chart::ChartAct>) -> Vec<u32> {
 
 /// A press made `cell` the active chart: the two swap. A cell of another symbol makes that symbol the active one
 /// (returned, for the engine), and the chart that was active keeps showing `base` as a pinned cell.
-fn activate(active: &mut chart::Chart, cell: &mut chart::Chart, base: &str) -> Option<String> {
+fn activate(active: &mut chart::Chart, cell: &mut chart::Chart, base: &str, quote: &str) -> Option<(String, String)> {
     let sym = std::mem::take(&mut cell.sym);
+    let sym_quote = cell.sym_quote.clone();
     std::mem::swap(active, cell);
-    (!sym.is_empty() && sym != base).then(|| { cell.sym = base.to_string(); sym })
+    (!sym.is_empty() && (sym != base || !sym_quote.eq_ignore_ascii_case(quote))).then(|| {
+        cell.sym = base.to_string();
+        cell.sym_quote = quote.to_string();
+        (sym, sym_quote)
+    })
 }
 
 impl App {
@@ -527,13 +535,15 @@ impl App {
             let hunting = self.hunter.open;
             if !hunting {
                 // a cell's pair button opened it: the pick goes to that cell
-                let cell = self.pick_cell.and_then(|k| self.others.iter().find(|o| o.0 == k)).map(|o| o.1.sym.clone()).filter(|s| !s.is_empty());
-                let shown = cell.as_deref().unwrap_or(&self.eng.base);
-                // a pinned cell is a USDT feed; the header button names the pair actually on screen
-                let quote = if cell.is_some() { "USDT" } else { self.eng.quote.as_str() };
+                let cell = self.pick_cell.and_then(|k| self.others.iter().find(|o| o.0 == k))
+                    .map(|o| (o.1.sym.clone(), o.1.sym_quote.clone())).filter(|(s, _)| !s.is_empty());
+                let shown = cell.as_ref().map_or(self.eng.base.as_str(), |(s, _)| s.as_str());
+                let quote = cell.as_ref().map_or(self.eng.quote.as_str(), |(_, q)| q.as_str());
                 if let Some((b, q)) = self.picker.show(ui, shown, quote, &tickers) {
                     match self.pick_cell.and_then(|k| self.others.iter_mut().find(|o| o.0 == k)) {
-                        Some(o) => if o.1.sym != b { o.1.sym = b; o.1.reset_view(); o.1.src = None; },
+                        Some(o) => if o.1.sym != b || !o.1.sym_quote.eq_ignore_ascii_case(&q) {
+                            o.1.sym = b; o.1.sym_quote = q; o.1.reset_view(); o.1.src = None;
+                        },
                         None => {
                             let (nb, nq) = picker::apply_pick(&self.eng.base, &b, &q);
                             self.pending_quote = Some(nq);
@@ -1036,10 +1046,12 @@ impl App {
         // a cell of another symbol has no orders here: its clicks must not reach the active symbol's order panel; its
         // scroll-back goes to its own feed
         let base = self.eng.base.clone();
+        let quote = self.eng.quote.clone();
         for o in self.others.iter_mut() {
-            if o.1.sym.is_empty() || o.1.sym == base { acts.append(&mut o.1.actions); continue }
+            if o.1.sym.is_empty() || (o.1.sym == base && o.1.sym_quote.eq_ignore_ascii_case(&quote)) { acts.append(&mut o.1.actions); continue }
             let older = cell_older(&mut o.1.actions);
-            if let Some(f) = self.feeds.get(&o.1.sym) { for tf in older { f.ensure_older(tf, ctx) } }
+            let key = cell_feed_key(&o.1.sym, &o.1.sym_quote);
+            if let Some(f) = self.feeds.get(&key) { for tf in older { f.ensure_older(tf, ctx) } }
         }
         for act in acts {
             match act {
@@ -1088,14 +1100,19 @@ impl App {
     /// One feed per symbol a visible cell pins (none in a one-chart layout); a feed whose symbol left the layout, or
     /// that runs another market than the mode's, closes.
     fn cell_feeds(&mut self, n: usize, ctx: &egui::Context) {
-        let base = &self.eng.base;
-        let want: Vec<(String, i64)> = if n < 2 { vec![] } else {
-            self.others.iter().filter(|o| o.0 < n && !o.1.sym.is_empty() && o.1.sym != *base).map(|o| (o.1.sym.clone(), o.1.tf)).collect()
+        let base = self.eng.base.clone();
+        let quote = self.eng.quote.clone();
+        let want: Vec<(String, String, i64)> = if n < 2 { vec![] } else {
+            self.others.iter().filter(|o| o.0 < n && !o.1.sym.is_empty()
+                && (o.1.sym != base || !o.1.sym_quote.eq_ignore_ascii_case(&quote)))
+                .map(|o| (o.1.sym.clone(), o.1.sym_quote.clone(), o.1.tf)).collect()
         };
         let market = cell_market(self.mode);
-        self.feeds.retain(|b, f| want.iter().any(|w| w.0 == *b) && f.market == market);
-        for (b, tf) in want {
-            let f = self.feeds.entry(b.clone()).or_insert_with(|| self.eng.cell_feed(&b, "USDT", market, ctx));
+        let want_keys: std::collections::HashSet<String> = want.iter().map(|(b, q, _)| cell_feed_key(b, q)).collect();
+        self.feeds.retain(|key, f| want_keys.contains(key) && f.market == market);
+        for (b, q, tf) in want {
+            let key = cell_feed_key(&b, &q);
+            let f = self.feeds.entry(key).or_insert_with(|| self.eng.cell_feed(&b, &q, market, ctx));
             f.ensure_tf(chart::native_tf(tf) as u32, ctx);
         }
         // T1_DIAG: each feed's state every 5 s (checks without a screen)
@@ -1131,6 +1148,7 @@ impl App {
     /// The chart area: one chart, or the layout's cells (a press in a cell makes it the active one).
     fn charts(&mut self, ui: &mut Ui, a: &depth::agg::Agg) {
         let base = self.eng.base.clone();
+        let active_quote = self.eng.quote.clone();
         self.chart.layout = self.layout.clone();
         for o in self.others.iter_mut() { o.1.layout = self.layout.clone(); if let Some(l) = o.1.layout_req.take() { self.layout = l; } }
         if let Some(l) = self.chart.layout_req.take() { self.layout = l; }
@@ -1143,13 +1161,16 @@ impl App {
         let cells = layout_cells(&self.layout, ui.available_rect_before_wrap());
         self.chart.mark_ex = Some(self.trade.ex);
         for o in self.others.iter_mut() { o.1.mark_ex = Some(self.trade.ex); }
-        if cells.len() == 1 { self.chart.multi = false; return self.chart.show(ui, a, self.mode, &base); }
+        if cells.len() == 1 { self.chart.multi = false; return self.chart.show_pair(ui, a, self.mode, &base, &active_quote); }
         self.fill_cells(cells.len());
         if let Some(p) = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()) {
             if let Some(k) = cells.iter().position(|r| r.contains(p)).filter(|k| *k != self.cell) {
                 // a press on the cell's pair button picks its symbol without activating it
                 if let Some(o) = self.others.iter_mut().find(|o| o.0 == k).filter(|o| !o.1.pick_rect.contains(p)) {
-                    if let Some(b) = activate(&mut self.chart, &mut o.1, &base) { self.pending_base = Some(b); }
+                    if let Some((b, q)) = activate(&mut self.chart, &mut o.1, &base, &active_quote) {
+                        self.pending_base = Some(b);
+                        self.pending_quote = Some(q);
+                    }
                     o.0 = self.cell;
                     self.cell = k;
                 }
@@ -1161,26 +1182,27 @@ impl App {
             child.set_clip_rect(r.intersect(ui.clip_rect()));
             if k == self.cell {
                 self.chart.multi = true;
-                self.chart.show(&mut child, a, self.mode, &base);
+                self.chart.show_pair(&mut child, a, self.mode, &base, &active_quote);
                 if std::mem::take(&mut self.chart.pick) { self.picker.open = true; self.pick_cell = None; }
             } else if let Some(o) = self.others.iter_mut().find(|o| o.0 == k) {
                 let c = &mut o.1;
                 c.multi = true;
                 c.adopt_drawings(&self.chart);
                 // a symbol of its own: its feed (`cell_market`), no account lines, orders or odds of the active symbol
-                if let Some(f) = self.feeds.get(&c.sym).filter(|_| c.sym != base) {
+                let cell_key = cell_feed_key(&c.sym, &c.sym_quote);
+                if let Some(f) = self.feeds.get(&cell_key).filter(|_| c.sym != base || !c.sym_quote.eq_ignore_ascii_case(&active_quote)) {
                     (c.lines, c.fills, c.odds) = (vec![], vec![], vec![]);
                     (c.confirm, c.trading, c.equity, c.amends) = (true, false, None, false);
-                    let sym = c.sym.clone();
+                    let (sym, cell_quote) = (c.sym.clone(), c.sym_quote.clone());
                     let cap = {
                         let mut fa = f.agg.lock().unwrap();
-                        if let Some(u) = usdt { fa.set_fx("USDT", u); }
-                        c.show(&mut child, &fa, f.market, &sym);
-                        f.caption(&fa)
+                        if let Some(u) = usdt { fa.set_fx(if cell_quote.eq_ignore_ascii_case("USDC") { "USDC" } else { "USDT" }, u); }
+                        c.show_pair(&mut child, &fa, f.market, &sym, &cell_quote);
+                        format!("{} · {}", picker::pair_label(&sym, &cell_quote), l(f.caption(&fa)))
                     };
                     {
                         let p = ui.painter().with_clip_rect(*r);
-                        let g = p.layout_no_wrap(l(cap).to_string(), prop(11.0), mu());
+                        let g = p.layout_no_wrap(cap, prop(11.0), mu());
                         // inside the plot corner, clear of the price and time axes
                         let br = egui::Rect::from_min_size(egui::pos2(r.right() - chart::AXIS_W - g.size().x - 14.0, r.bottom() - chart::TIME_H - g.size().y - 8.0), g.size() + egui::vec2(10.0, 4.0));
                         p.rect(br, 3, panel(), egui::Stroke::new(1.0, line()), egui::StrokeKind::Inside);
@@ -1190,7 +1212,7 @@ impl App {
                     c.lines = self.chart.lines.clone();
                     c.fills = self.chart.fills.clone();
                     (c.confirm, c.trading, c.equity, c.amends) = (self.chart.confirm, self.chart.trading, self.chart.equity, self.chart.amends);
-                    c.show(&mut child, a, self.mode, &base);
+                    c.show_pair(&mut child, a, self.mode, &base, &active_quote);
                 }
                 self.chart.adopt_drawings(c);
                 if std::mem::take(&mut c.pick) { self.picker.open = true; self.pick_cell = Some(k); }
@@ -1524,7 +1546,8 @@ impl App {
         self.eng.ensure_tf(chart::native_tf(self.chart.tf) as u32, &ctx);
         let n = layout_cells(&self.layout, egui::Rect::NOTHING).len();
         let base = self.eng.base.clone();
-        let tfs: Vec<i64> = self.others.iter().filter(|o| o.0 < n && (o.1.sym.is_empty() || o.1.sym == base)).map(|o| o.1.tf).collect();
+        let tfs: Vec<i64> = self.others.iter().filter(|o| o.0 < n && (o.1.sym.is_empty()
+            || (o.1.sym == base && o.1.sym_quote.eq_ignore_ascii_case(&self.eng.quote)))).map(|o| o.1.tf).collect();
         for tf in tfs { self.eng.ensure_tf(chart::native_tf(tf) as u32, &ctx); }
         self.cell_feeds(n, &ctx);
         self.book.show_tape = self.prefs.book_tape;
@@ -1679,23 +1702,34 @@ mod tests {
         // a cell's own symbol persists; a layout saved before it follows the active symbol
         let (s, lossy) = load_settings(r#"{"charts": [[1, {"tf": 60, "sym": "ETH"}], [2, {"tf": 240}]]}"#);
         let c = s.charts.unwrap();
-        assert!(!lossy && c[0].1.sym == "ETH" && c[1].1.sym.is_empty());
+        assert!(!lossy && c[0].1.sym == "ETH" && c[0].1.sym_quote == "USDT" && c[1].1.sym.is_empty());
     }
 
     #[test]
     fn activating_a_cell_of_another_symbol() {
         let (mut active, mut cell) = (chart::Chart::default(), chart::Chart::default());
-        (cell.tf, cell.sym) = (60, "ETH".into());
-        // ETH becomes the active symbol, the chart left keeps BTC
-        assert_eq!(activate(&mut active, &mut cell, "BTC").as_deref(), Some("ETH"));
-        assert!(active.tf == 60 && active.sym.is_empty() && cell.sym == "BTC");
+        (cell.tf, cell.sym, cell.sym_quote) = (60, "ETH".into(), "USDC".into());
+        // ETH/USDC becomes active, and the chart left keeps BTC/USDT.
+        assert_eq!(activate(&mut active, &mut cell, "BTC", "USDT"), Some(("ETH".into(), "USDC".into())));
+        assert!(active.tf == 60 && active.sym.is_empty() && cell.sym == "BTC" && cell.sym_quote == "USDT");
         // a cell on the active symbol (pinned or following): a plain swap, both follow
-        assert_eq!(activate(&mut active, &mut cell, "BTC"), None);
+        assert_eq!(activate(&mut active, &mut cell, "BTC", "USDT"), None);
         assert!(active.sym.is_empty() && cell.sym.is_empty());
         let mut pinned = chart::Chart::default();
-        pinned.sym = "BTC".into();
-        assert_eq!(activate(&mut active, &mut pinned, "BTC"), None);
+        (pinned.sym, pinned.sym_quote) = ("BTC".into(), "USDC".into());
+        assert_eq!(activate(&mut active, &mut pinned, "BTC", "USDT"), Some(("BTC".into(), "USDC".into())));
+        assert!(active.sym.is_empty() && pinned.sym == "BTC" && pinned.sym_quote == "USDT");
+        assert_eq!(activate(&mut active, &mut pinned, "BTC", "USDT"), None);
         assert!(active.sym.is_empty() && pinned.sym.is_empty());
+        assert_eq!(cell_feed_key("BTC", "USDT"), "BTC/USDT");
+        assert_ne!(cell_feed_key("BTC", "USDT"), cell_feed_key("BTC", "USDC"));
+        let legacy: chart::Chart = serde_json::from_str(r#"{"sym":"BTC"}"#).unwrap();
+        assert_eq!((legacy.sym.as_str(), legacy.sym_quote.as_str()), ("BTC", "USDT"));
+        let mut current = chart::Chart::default();
+        current.sym = "BTC".into();
+        current.sym_quote = "USDC".into();
+        let current: chart::Chart = serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
+        assert_eq!((current.sym.as_str(), current.sym_quote.as_str()), ("BTC", "USDC"));
     }
 
     #[test]

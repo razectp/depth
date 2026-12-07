@@ -1,4 +1,4 @@
-//! Bybit v5 private API: unified account, linear USDT perps (`category=linear`), options, wallets /
+//! Bybit v5 private API: unified account, linear USDT/USDC perps (`category=linear`), options, wallets /
 //! transfers and the private stream, behind the functions trade.rs dispatches to. Unified symbols
 //! ("BTCUSDT") and base-unit sizes in and out.
 use super::*;
@@ -182,24 +182,60 @@ pub async fn option_cancel(k: &Keys, symbol: &str, id: &str) -> Result<()> {
 
 /// Rows per `/v5/order/realtime` page (the maximum; the default is 20).
 const PAGE: usize = 50;
+const POSITION_PAGE: usize = 200;
+const LINEAR_SETTLE_COINS: [&str; 2] = ["USDT", "USDC"];
+
+/// Snapshot pagination that does not silently turn a capped walk or a stuck cursor into a
+/// complete account view. Endpoint-specific cursors are followed even when a page is short.
+async fn bybit_paged<F, Fut>(max: usize, key: impl Fn(&Value) -> String, mut fetch: F) -> Result<Vec<Value>>
+where F: FnMut(Option<String>) -> Fut, Fut: std::future::Future<Output = Result<(Vec<Value>, Option<String>)>> {
+    let (mut out, mut seen, mut cursor) = (vec![], std::collections::HashSet::new(), None);
+    for _ in 0..max {
+        let (rows, next) = fetch(cursor.clone()).await?;
+        out.extend(rows.into_iter().filter(|r| seen.insert(key(r))));
+        match next {
+            Some(c) if cursor.as_ref() != Some(&c) => cursor = Some(c),
+            Some(_) => bail!("bybit pagination cursor did not advance; snapshot is incomplete"),
+            None => return Ok(out),
+        }
+    }
+    if cursor.is_some() { bail!("bybit listing exceeded {max} pages; snapshot is incomplete"); }
+    Ok(out)
+}
 
 /// One page of `/v5/order/realtime` and the cursor of the next (only while the page is full).
 fn realtime_page(v: &Value) -> (Vec<Value>, Option<String>) {
     let rows = v["list"].as_array().cloned().unwrap_or_default();
-    let next = v["nextPageCursor"].as_str().filter(|c| !c.is_empty() && rows.len() >= PAGE).map(String::from);
+    let next = v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(String::from);
     (rows, next)
 }
 
-/// Every open order of a category (conditional / TP/SL rows included), all pages: 50 per request,
-/// linear without a symbol is scoped by settleCoin. Snapshots only (resync, reconcile, own TP/SL adds).
-// ponytail: stops at 20 pages (1000 rows); raise it if an account really rests more than that
-pub(super) async fn realtime(k: &Keys, category: &str, symbol: Option<&str>) -> Result<Vec<Value>> {
-    paged(20, |o| o["orderId"].to_string(), |cursor| async move {
+/// One settleCoin scope of `/v5/order/realtime`; snapshots only (resync, reconcile, own TP/SL adds).
+async fn realtime_scope(k: &Keys, category: &str, symbol: Option<&str>, settle_coin: Option<&str>) -> Result<Vec<Value>> {
+    bybit_paged(20, |o| o["orderId"].to_string(), |cursor| async move {
         let mut q = json!({"category": category, "limit": PAGE.to_string()});
-        match symbol { Some(s) => q["symbol"] = s.into(), None if category == "linear" => q["settleCoin"] = "USDT".into(), None => {} }
+        match symbol {
+            Some(s) => q["symbol"] = s.into(),
+            None => if let Some(settle) = settle_coin { q["settleCoin"] = settle.into(); },
+        }
         if let Some(c) = cursor { q["cursor"] = c.into(); }
         Ok(realtime_page(&bybit(k, true, "/v5/order/realtime", q).await?))
     }).await
+}
+
+/// Every open order of a category (conditional / TP/SL rows included), all pages: 50 per request.
+/// Linear snapshots without a symbol cover both supported settle coins; a symbol-scoped request is
+/// already unambiguous. Stops after 20 pages per scope (1000 rows) to bound snapshots.
+pub(super) async fn realtime(k: &Keys, category: &str, symbol: Option<&str>) -> Result<Vec<Value>> {
+    if category == "linear" && symbol.is_none() {
+        let mut all = Vec::new();
+        for settle in LINEAR_SETTLE_COINS {
+            all.extend(realtime_scope(k, category, None, Some(settle)).await?);
+        }
+        Ok(all)
+    } else {
+        realtime_scope(k, category, symbol, None).await
+    }
 }
 
 pub async fn option_orders(k: &Keys) -> Result<Vec<OpenOrder>> {
@@ -240,10 +276,23 @@ pub async fn cancel(k: &Keys, symbol: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `/v5/order/cancel-all` body: the whole USDT linear account, one order class: resting orders
+/// A cancel acknowledgement is asynchronous. If the request fails, a live open-order read decides
+/// whether the row is still present (failure) or already gone (the failed reply was stale).
+async fn cancel_reconciled(k: &Keys, o: &OpenOrder) -> Result<()> {
+    match cancel(k, &o.symbol, &o.id).await {
+        Ok(()) => Ok(()),
+        Err(e) => match realtime(k, "linear", Some(&o.symbol)).await {
+            Ok(rows) if !rows.iter().any(|r| r["orderId"].as_str() == Some(o.id.as_str()) && tpsl::bybit_row(r).is_none()) => Ok(()),
+            Ok(_) => Err(anyhow!("cancel failed and order remains open: {e:#}")),
+            Err(read) => Err(anyhow!("cancel failed ({e:#}) and order status could not be reconciled ({read:#})")),
+        },
+    }
+}
+
+/// `/v5/order/cancel-all` body: one linear settleCoin scope, one order class: resting orders
 /// (`Order`), or conditional orders except TP/SL and trailing stops (`StopOrder` + `Stop`).
-pub(super) fn cancel_all_body(conditional: bool) -> Value {
-    let mut b = json!({"category": "linear", "settleCoin": "USDT", "orderFilter": if conditional { "StopOrder" } else { "Order" }});
+pub(super) fn cancel_all_body(settle_coin: &str, conditional: bool) -> Value {
+    let mut b = json!({"category": "linear", "settleCoin": settle_coin, "orderFilter": if conditional { "StopOrder" } else { "Order" }});
     if conditional { b["stopOrderType"] = "Stop".into(); }
     b
 }
@@ -257,35 +306,96 @@ fn cancelled_ids(v: &Value) -> Result<Vec<String>> {
 /// Given rows the cancel-all calls did not report cancelled that still need a single cancel: trigger
 /// rows (trailing stops, which no bulk filter reaches without taking TP/SL too), and every plain
 /// row when the resting-order call failed (plain rows missing from a good answer already filled).
-fn leftovers<'a>(orders: &'a [OpenOrder], done: &'a std::collections::HashSet<String>, plain_ok: bool) -> impl Iterator<Item = &'a OpenOrder> {
-    orders.iter().filter(move |o| !done.contains(&o.id) && (o.trigger.is_some() || !plain_ok))
+#[derive(Default)]
+#[cfg(test)]
+struct CancelScope {
+    done: std::collections::HashSet<String>,
+    plain_ok: bool,
 }
 
-/// Every resting and conditional order of the USDT linear account, given or not (two cancel-all
-/// calls), then `leftovers` one by one. TP/SL stay (tpsl::cancel_all): the venue's only bulk filter
-/// for them also takes conditional entries and trailing stops. A call cancels at most 500 orders
-/// (picked at random); hitting that cap is reported as a failure line.
+#[cfg(test)]
+fn leftovers<'a>(orders: &'a [OpenOrder], scopes: &'a std::collections::HashMap<&'static str, CancelScope>) -> impl Iterator<Item = &'a OpenOrder> {
+    orders.iter().filter(move |o| {
+        let Some(coin) = linear_settle_coin(&o.symbol) else { return true };
+        let Some(scope) = scopes.get(coin) else { return true };
+        !scope.done.contains(&o.id) && (o.trigger.is_some() || !scope.plain_ok)
+    })
+}
+
+/// Every resting and conditional order of both supported linear settle coins, given or not (four cancel-all
+/// calls). The bulk answer only acknowledges acceptance, so after a short wait the open orders are
+/// read again and anything still resting is cancelled one by one, then read once more. TP/SL stay
+/// (`tpsl::cancel_all`): the venue's only bulk filter for them also takes conditional entries and
+/// trailing stops. A call cancels at most 500 orders (picked at random); hitting that cap is reported
+/// as a failure line.
 pub async fn cancel_all(k: &Keys, orders: &[OpenOrder]) -> Result<CancelReport> {
-    let (mut rep, mut done, mut plain_ok) = (CancelReport::default(), std::collections::HashSet::new(), false);
-    for conditional in [false, true] {
-        let what = if conditional { "conditional orders" } else { "resting orders" };
-        match bybit(k, false, "/v5/order/cancel-all", cancel_all_body(conditional)).await.and_then(|v| cancelled_ids(&v)) {
-            Ok(ids) => {
-                if ids.len() >= 500 { rep.failed.push(format!("bybit cancel-all {what}: 500 cancelled, the most one call takes; more may still be open")); }
-                rep.sent += ids.len();
-                done.extend(ids);
-                plain_ok |= !conditional;
+    let mut rep = CancelReport::default();
+    for settle in LINEAR_SETTLE_COINS {
+        for conditional in [false, true] {
+            let what = if conditional { "conditional orders" } else { "resting orders" };
+            match bybit(k, false, "/v5/order/cancel-all", cancel_all_body(settle, conditional)).await.and_then(|v| cancelled_ids(&v)) {
+                Ok(ids) => {
+                    if ids.len() >= 500 { rep.failed.push(format!("bybit cancel-all {settle} {what}: 500 cancelled, the most one call takes; more may still be open")); }
+                    rep.sent += ids.len();
+                }
+                Err(e) => rep.failed.push(format!("bybit cancel-all {settle} {what}: {e:#}")),
             }
-            Err(e) => rep.failed.push(format!("bybit cancel-all {what}: {e:#}")),
         }
     }
-    for o in leftovers(orders, &done, plain_ok) { rep.add(format!("{} {}", o.symbol, o.id), cancel(k, &o.symbol, &o.id).await); }
+    // Do not treat the bulk response's list as final: cancel-all only acknowledges acceptance.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let residual = match open_orders(k).await {
+        Ok(open) => open,
+        Err(e) => {
+            rep.failed.push(format!("bybit cancel-all was accepted but open orders could not be reconciled: {e:#}"));
+            // The state is unknown: attempt every row from the caller's snapshot, including rows
+            // whose bulk response listed them as accepted.
+            orders.to_vec()
+        }
+    };
+    let mut attempted = std::collections::HashSet::new();
+    for o in &residual {
+        attempted.insert(o.id.clone());
+        rep.add(format!("{} {}", o.symbol, o.id), cancel_reconciled(k, o).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    match open_orders(k).await {
+        Ok(still_open) => {
+            for o in still_open {
+                if attempted.insert(o.id.clone()) {
+                    rep.add(format!("{} {}", o.symbol, o.id), cancel_reconciled(k, &o).await);
+                } else {
+                    rep.failed.push(format!("{} {} remains open after cancel was acknowledged; verify it at Bybit", o.symbol, o.id));
+                }
+            }
+        }
+        Err(e) => rep.failed.push(format!("Bybit accepted cancel requests but final open-order state is unconfirmed: {e:#}")),
+    }
     Ok(rep)
 }
 
+/// The account-scoped linear APIs in this module support only USDT and USDC settlements.
+#[cfg(test)]
+fn linear_settle_coin(symbol: &str) -> Option<&'static str> {
+    LINEAR_SETTLE_COINS.into_iter().find(|coin| symbol.strip_suffix(coin).is_some_and(|base| !base.is_empty()))
+}
+
+fn position_page(v: &Value) -> (Vec<Value>, Option<String>) {
+    let rows = v["list"].as_array().cloned().unwrap_or_default();
+    let next = v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(String::from);
+    (rows, next)
+}
+
 pub async fn positions(k: &Keys) -> Result<Vec<Position>> {
-    let v = bybit(k, true, "/v5/position/list", json!({"category": "linear", "settleCoin": "USDT"})).await?;
-    Ok(v["list"].as_array().into_iter().flatten().filter(|p| n(&p["size"]) > 0.0).map(bybit_position).collect())
+    let mut rows = Vec::new();
+    for settle in LINEAR_SETTLE_COINS {
+        rows.extend(bybit_paged(20, |p| format!("{}:{}", p["symbol"], p["positionIdx"]), |cursor| async move {
+            let mut q = json!({"category": "linear", "settleCoin": settle, "limit": POSITION_PAGE.to_string()});
+            if let Some(c) = cursor { q["cursor"] = c.into(); }
+            Ok(position_page(&bybit(k, true, "/v5/position/list", q).await?))
+        }).await?);
+    }
+    Ok(rows.iter().filter(|p| n(&p["size"]) > 0.0).map(bybit_position).collect())
 }
 
 pub async fn open_orders(k: &Keys) -> Result<Vec<OpenOrder>> {
@@ -433,16 +543,37 @@ pub async fn fills_window(k: &Keys, symbol: &str, t0: i64, t1: i64, out: &mut Ve
 
 pub async fn history(k: &Keys, side: impl Fn(&Value) -> Side, h: &mut History) -> Result<()> {
     let ex = Exchange::Bybit;
-    let o = bybit(k, true, "/v5/order/history", json!({"category": "linear", "settleCoin": "USDT", "limit": "50"})).await?;
-    h.orders = o["list"].as_array().into_iter().flatten().map(|o| HistOrder {
+    let mut order_rows = Vec::new();
+    let mut execution_rows = Vec::new();
+    for settle in LINEAR_SETTLE_COINS {
+        order_rows.extend(bybit_paged(20, |o| o["orderId"].to_string(), |cursor| async move {
+            let mut q = json!({"category": "linear", "settleCoin": settle, "limit": "50"});
+            if let Some(c) = cursor { q["cursor"] = c.into(); }
+            let v = bybit(k, true, "/v5/order/history", q).await?;
+            Ok((v["list"].as_array().cloned().unwrap_or_default(), v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(String::from)))
+        }).await?);
+        execution_rows.extend(bybit_paged(20, |e| e["execId"].to_string(), |cursor| async move {
+            let mut q = json!({"category": "linear", "settleCoin": settle, "limit": "100"});
+            if let Some(c) = cursor { q["cursor"] = c.into(); }
+            let v = bybit(k, true, "/v5/execution/list", q).await?;
+            Ok((v["list"].as_array().cloned().unwrap_or_default(), v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(String::from)))
+        }).await?);
+    }
+    h.orders = order_rows.iter().map(|o| HistOrder {
         ex, symbol: o["symbol"].as_str().unwrap_or_default().into(), side: side(&o["side"]), kind: o["orderType"].as_str().unwrap_or_default().into(),
         price: n(&o["price"]), avg: n(&o["avgPrice"]), qty: n(&o["qty"]), filled: n(&o["cumExecQty"]), status: o["orderStatus"].as_str().unwrap_or_default().into(), ts: n(&o["createdTime"]) as i64,
     }).collect();
-    let e = bybit(k, true, "/v5/execution/list", json!({"category": "linear", "settleCoin": "USDT", "limit": "100"})).await?;
-    h.fills = e["list"].as_array().into_iter().flatten().filter_map(bybit_fill).collect();
-    let c = bybit(k, true, "/v5/position/closed-pnl", json!({"category": "linear", "limit": "100"})).await?;
+    h.fills = execution_rows.iter().filter_map(bybit_fill).collect();
+    // closed-pnl has no settleCoin: one linear walk covers USDT and USDC. The default window is
+    // seven days; pages past the first 100 were dropped before.
+    let closed_rows = bybit_paged(20, |c| format!("{}:{}", c["symbol"], c["orderId"]), |cursor| async move {
+        let mut q = json!({"category": "linear", "limit": "100"});
+        if let Some(c) = cursor { q["cursor"] = c.into(); }
+        let v = bybit(k, true, "/v5/position/closed-pnl", q).await?;
+        Ok((v["list"].as_array().cloned().unwrap_or_default(), v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(String::from)))
+    }).await?;
     // the row's side is the closing order's side: Sell closed a long
-    h.closed = c["list"].as_array().into_iter().flatten().map(|c| ClosedPnl {
+    h.closed = closed_rows.iter().map(|c| ClosedPnl {
         ex, symbol: c["symbol"].as_str().unwrap_or_default().into(), long: Some(side(&c["side"]) == Side::Sell), qty: crate::opt_num(&c["closedSize"]),
         entry: crate::opt_num(&c["avgEntryPrice"]), exit: crate::opt_num(&c["avgExitPrice"]), pnl: n(&c["closedPnl"]), ts: n(&c["updatedTime"]) as i64, opened: None,
     }).collect();
@@ -487,7 +618,7 @@ pub async fn funding_paid(k: &Keys, p: &Position, known: Option<i64>, cur: f64, 
         let mut cursor = String::new();
         for _ in 0..20 {
             let mut q = json!({"accountType": "UNIFIED", "category": "linear", "type": "SETTLEMENT", "startTime": start.to_string(), "endTime": end.to_string(), "limit": "50"});
-            if let Some(b) = p.symbol.strip_suffix("USDT") { q["baseCoin"] = b.into(); }
+            if let Some(b) = p.symbol.strip_suffix("USDT").or_else(|| p.symbol.strip_suffix("USDC")) { q["baseCoin"] = b.into(); }
             if !cursor.is_empty() { q["cursor"] = cursor.clone().into(); }
             let v = bybit(k, true, "/v5/account/transaction-log", q).await?;
             let rows = v["list"].as_array().cloned().unwrap_or_default();
@@ -596,34 +727,52 @@ mod tests {
             None => json!({"list": rows(0, 50), "nextPageCursor": "page_token%3D1%26"}),
             Some("page_token%3D1%26") => json!({"list": rows(50, 100), "nextPageCursor": "page_token%3D2%26"}),
             Some("page_token%3D2%26") => json!({"list": rows(100, 120), "nextPageCursor": "page_token%3D3%26"}),
+            Some("page_token%3D3%26") => json!({"list": [], "nextPageCursor": ""}),
             Some(c) => panic!("unexpected cursor {c}"),
         };
-        let all = paged(20, |o| o["orderId"].to_string(), |c| async move { Ok(realtime_page(&server(c))) }).now_or_never().unwrap().unwrap();
+        let all = bybit_paged(20, |o| o["orderId"].to_string(), |c| async move { Ok(realtime_page(&server(c))) }).now_or_never().unwrap().unwrap();
         assert_eq!(all.len(), 120);
         assert_eq!((all[0]["orderId"].as_str(), all[119]["orderId"].as_str()), (Some("0"), Some("119")));
-        // a full page with an empty cursor is the last one; a missing list is an empty page
+        // a short page with a cursor still has a following page
+        assert_eq!(realtime_page(&json!({"list": rows(0, 20), "nextPageCursor": "next"})).1.as_deref(), Some("next"));
+        // an empty cursor ends even a full page; a missing list is an empty page
         assert_eq!(realtime_page(&json!({"list": rows(0, 50), "nextPageCursor": ""})).1, None);
         assert_eq!(realtime_page(&json!({})), (vec![], None));
+        let capped = bybit_paged(1, |o| o["orderId"].to_string(), |_c| async move { Ok(realtime_page(&json!({"list": rows(0, 50), "nextPageCursor": "next"}))) }).now_or_never().unwrap();
+        assert!(capped.is_err(), "a page cap must fail rather than return a partial snapshot");
     }
 
     #[test]
     fn cancel_all_scope_and_leftovers() {
-        assert_eq!(cancel_all_body(false), json!({"category": "linear", "settleCoin": "USDT", "orderFilter": "Order"}));
-        assert_eq!(cancel_all_body(true), json!({"category": "linear", "settleCoin": "USDT", "orderFilter": "StopOrder", "stopOrderType": "Stop"}));
+        assert_eq!(cancel_all_body("USDT", false), json!({"category": "linear", "settleCoin": "USDT", "orderFilter": "Order"}));
+        assert_eq!(cancel_all_body("USDT", true), json!({"category": "linear", "settleCoin": "USDT", "orderFilter": "StopOrder", "stopOrderType": "Stop"}));
+        assert_eq!(cancel_all_body("USDC", false), json!({"category": "linear", "settleCoin": "USDC", "orderFilter": "Order"}));
         // documented answer shape; success "0" is a failure
         let ids = cancelled_ids(&json!({"list": [{"orderId": "1616024329462743808", "orderLinkId": "1616024329462743809"}, {"orderId": "b", "orderLinkId": ""}], "success": "1"})).unwrap();
         assert_eq!(ids, ["1616024329462743808", "b"]);
         assert!(cancelled_ids(&json!({"list": [], "success": "0"})).is_err());
         assert_eq!(cancelled_ids(&json!({"list": []})).unwrap(), Vec::<String>::new());
-        let row = |id: &str, trigger: Option<f64>| OpenOrder { ex: Exchange::Bybit, symbol: "BTCUSDT".into(), id: id.into(), side: Side::Sell, price: 0.0, qty: 1.0, filled: 0.0,
+        let row = |symbol: &str, id: &str, trigger: Option<f64>| OpenOrder { ex: Exchange::Bybit, symbol: symbol.into(), id: id.into(), side: Side::Sell, price: 0.0, qty: 1.0, filled: 0.0,
             kind: "Market".into(), tif: String::new(), reduce_only: true, ts: 0, pos: None, client_id: None, trigger };
-        let orders = [row("plain", None), row("cond", Some(90.0)), row("trail", Some(95.0)), row("filled", None)];
-        let done: std::collections::HashSet<String> = ["plain".to_string(), "cond".to_string()].into();
-        let ids = |plain_ok| leftovers(&orders, &done, plain_ok).map(|o| o.id.as_str()).collect::<Vec<_>>();
-        // the trailing stop no bulk call reached goes one by one; a plain row missing from a good answer is gone already
-        assert_eq!(ids(true), ["trail"]);
-        // the resting-order call failed: its plain rows go one by one too
-        assert_eq!(ids(false), ["trail", "filled"]);
+        let orders = [row("BTCUSDT", "u-plain", None), row("BTCUSDT", "u-trail", Some(90.0)), row("BTCUSDC", "c-plain", None), row("BTCUSDC", "c-cond", Some(95.0))];
+        let mut scopes = std::collections::HashMap::new();
+        scopes.insert("USDT", CancelScope { done: ["u-plain".to_string()].into(), plain_ok: true });
+        // USDT succeeded, but USDC's plain cancel-all failed; its order still needs an individual cancel.
+        scopes.insert("USDC", CancelScope { done: std::collections::HashSet::new(), plain_ok: false });
+        let ids = leftovers(&orders, &scopes).map(|o| o.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["u-trail", "c-plain", "c-cond"]);
+        assert_eq!(linear_settle_coin("BTCUSDC"), Some("USDC"));
+        assert_eq!(linear_settle_coin("BTCUSDT"), Some("USDT"));
+        assert_eq!(linear_settle_coin("BTCUSD"), None);
+    }
+
+    #[test]
+    fn position_pages_follow_cursors_and_keep_settle_scopes_separate() {
+        let rows = |start: usize, end: usize| (start..end).map(|i| json!({"symbol": format!("S{i}USDC"), "positionIdx": 0})).collect::<Vec<_>>();
+        let (page, next) = position_page(&json!({"list": rows(0, POSITION_PAGE), "nextPageCursor": "next"}));
+        assert_eq!((page.len(), next.as_deref()), (POSITION_PAGE, Some("next")));
+        let (page, next) = position_page(&json!({"list": rows(0, POSITION_PAGE - 1), "nextPageCursor": "next"}));
+        assert_eq!((page.len(), next.as_deref()), (POSITION_PAGE - 1, Some("next")));
     }
 
     #[test]

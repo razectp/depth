@@ -1,7 +1,7 @@
 //! Background data engine: one tokio runtime per subscribed base asset, feeding a shared `Agg`.
 //! Switching the base drops the whole runtime, which cancels every connector task (some
 //! connectors spawn nested tasks, so aborting handles one by one would leak).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::collections::VecDeque;
@@ -95,6 +95,8 @@ pub struct Account {
     pub plans: VecDeque<PlanRun>,
     /// orders whose request got no readable answer and that no push has shown yet: (venue, client id)
     pub unknown: Vec<(Exchange, String)>,
+    /// order edits already running; prevents concurrent retry from replacing the same row twice
+    amending: HashSet<(Exchange, bool, String, String)>,
 }
 
 /// What became of one order request: the venue's id, refused (or never sent), or unknown: no
@@ -136,9 +138,10 @@ impl Account {
     /// the newest finished ones. The oldest finished go first.
     fn trim_algos(&mut self) {
         const KEEP: usize = 32;
-        let now = now_ms();
-        // a venue-run TWAP past its end is over even if no push marked it done
-        let finished = |j: &AlgoJob| j.status == "done" || j.cancelled || (j.venue_id.is_some() && j.end_ms < now);
+        // `cancelled` means a request is in flight for both client and venue TWAPs. Keep that job
+        // until its executor/cancel task marks a terminal status; a client TWAP may still be asleep.
+        let finished = |j: &AlgoJob| j.status == "done" || j.status == "cancelled"
+            || (j.venue_id.is_none() && j.status.starts_with("failed:"));
         let mut extra = self.algos.iter().filter(|j| finished(j)).count().saturating_sub(KEEP);
         if extra == 0 { return; }
         self.algos.retain(|j| if finished(j) && extra > 0 { extra -= 1; false } else { true });
@@ -563,6 +566,12 @@ fn shift_day(a: &mut Account, ex: Exchange, from: &str, to: &str, coin: &str, am
 /// ponytail: held positions and this guard count USD / USDC 1:1 with USDT (a few bp off); the route
 /// preview (`check_plan`) values each leg at the live rate
 pub(crate) fn risk_ctx(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f64, now: i64, off: i64) -> (depth::risk::Ctx, f64) {
+    risk_ctx_excluding(a, ex, req, ref_px, now, off, None)
+}
+
+/// Like `risk_ctx`, but the order being replaced is omitted from pending exposure. The replacement
+/// contributes its own remaining size through `risk::check`, so retaining both would count it twice.
+fn risk_ctx_excluding(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f64, now: i64, off: i64, exclude: Option<(Exchange, &str, &str)>) -> (depth::risk::Ctx, f64) {
     let sym = |p: &&Position| p.symbol == req.symbol;
     let mark = Some(ref_px).filter(|x| *x > 0.0).or_else(|| a.positions.iter().filter(sym).find(|p| p.ex == ex && p.mark > 0.0).map(|p| p.mark));
     // a position without a mark is unknown value, not zero: NaN makes the check refuse
@@ -570,7 +579,8 @@ pub(crate) fn risk_ctx(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f6
     // resting orders of the symbol join the position when they fill (gross, both sides); a
     // reduce-only order only closes what `held_usdt` already counts, so it is not added twice.
     // A conditional market order carries price 0: value it at its trigger (or the reference price).
-    let pending_usdt = a.orders.iter().filter(|o| o.symbol == req.symbol && !o.reduce_only).map(|o| {
+    let pending_usdt = a.orders.iter().filter(|o| o.symbol == req.symbol && !o.reduce_only
+        && !exclude.is_some_and(|(e, symbol, id)| o.ex == e && o.symbol == symbol && o.id == id)).map(|o| {
         let px = if o.price > 0.0 { o.price } else { o.trigger.unwrap_or(ref_px) };
         (o.qty - o.filled).max(0.0) * px.max(0.0)
     }).filter(|x| x.is_finite()).sum();
@@ -585,6 +595,21 @@ fn risk_gate(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f64) -> Resu
     let lim = a.limits;
     let (c, r) = risk_ctx(a, ex, req, ref_px, now_ms(), crate::local_offset_ms());
     depth::risk::check(req, r, &c, &lim)
+}
+
+fn risk_gate_replacing(a: &mut Account, ex: Exchange, req: &OrderReq, ref_px: f64, old: &OpenOrder) -> Result<(), String> {
+    let lim = a.limits;
+    let (c, r) = risk_ctx_excluding(a, ex, req, ref_px, now_ms(), crate::local_offset_ms(), Some((old.ex, &old.symbol, &old.id)));
+    depth::risk::check(req, r, &c, &lim)
+}
+
+fn algo_should_stop(account: &Arc<Mutex<Account>>, id: u64) -> bool {
+    !account.lock().unwrap().algos.iter().any(|j| j.id == id && !j.cancelled)
+}
+
+struct AmendGuard { account: Arc<Mutex<Account>>, key: (Exchange, bool, String, String) }
+impl Drop for AmendGuard {
+    fn drop(&mut self) { self.account.lock().unwrap().amending.remove(&self.key); }
 }
 
 /// Risk limits for a routed order before it is shown or sent: the price band per leg against its
@@ -1715,7 +1740,23 @@ impl Engine {
                 Err(e) => Err(e),
             };
             let what = format!("{ex:?} {} {} {symbol} {qty} {}", if margin.is_some() { "margin" } else { "spot" }, if side == depth::Side::Buy { "buy" } else { "sell" }, kind.label());
-            { let mut a = account.lock().unwrap(); match res { Ok(id) => a.note(format!("OK {what} id {id}"), true), Err(e) => a.note(format!("FAIL {what}: {e:#}"), false) } }
+            {
+                let mut a = account.lock().unwrap();
+                match res {
+                    Ok(submission) => {
+                        a.note(format!("OK {what} id {}", submission.id), true);
+                        match submission.repay {
+                            trade::spot::RepayOutcome::NotRequested => {}
+                            trade::spot::RepayOutcome::VenueManaged => a.note(format!("NOTE {what}: repayment is managed by the venue"), true),
+                            trade::spot::RepayOutcome::Repaid { coin, filled } => a.note(format!("OK {what}: Repay confirmed for {filled} filled {coin}"), true),
+                            trade::spot::RepayOutcome::Pending { coin, status, filled, qty, message } => a.note(format!("NOTE {what}: Repay for {coin} is pending ({status}, filled {filled}/{qty}): {message}"), false),
+                            trade::spot::RepayOutcome::Skipped { status, filled, qty } => a.note(format!("NOTE {what}: Repay skipped ({status}, filled {filled}/{qty})"), true),
+                            trade::spot::RepayOutcome::Failed { coin, filled, message } => a.note(format!("FAIL {what}: Repay for {coin} failed after {filled} filled: {message}"), false),
+                        }
+                    }
+                    Err(e) => a.note(format!("FAIL {what}: {e:#}"), false),
+                }
+            }
             ctx.request_repaint();
             // a market order has filled by now; a limit shows as resting
             for wait in [500, 2_500] {
@@ -1848,7 +1889,9 @@ impl Engine {
         rt.spawn(async move {
             let mut i = 0;
             while i < sizes.len() {
-                if account.lock().unwrap().algos.iter().any(|j| j.id == id && j.cancelled) { break; }
+                // A bounded history list can lose only terminal jobs, but treat a missing id as a
+                // stop too: never resume an executor after its row has gone away.
+                if algo_should_stop(&account, id) { break; }
                 // the venue's own book; stale (pair switched away, venue down) means wait
                 let bbo = {
                     let a = agg.lock().unwrap();
@@ -2052,8 +2095,12 @@ impl Engine {
     /// answer for its final fill to close that).
     pub fn replace_order(&self, o: &OpenOrder, spot: bool, price: f64, qty: f64, ctx: &eframe::egui::Context) {
         let (Some(rt), account, ctx, o, agg, base, quote) = (self.acct_rt.as_ref(), self.account.clone(), ctx.clone(), o.clone(), self.agg.clone(), self.base.clone(), self.quote.clone()) else { return };
+        let amend_key = (o.ex, spot, o.symbol.clone(), o.id.clone());
+        if !account.lock().unwrap().amending.insert(amend_key.clone()) { return; }
         rt.spawn(async move {
-            let Some(k) = account.lock().unwrap().keys.get(&o.ex).cloned() else { return };
+            let _amend_guard = AmendGuard { account: account.clone(), key: amend_key };
+            let key = { account.lock().unwrap().keys.get(&o.ex).cloned() };
+            let Some(k) = key else { return };
             let what = format!("{:?} {} {} {}@{} -> {qty}@{price}", o.ex, o.symbol, o.id, o.qty, o.price);
             let note = |msg: String, ok: bool| { account.lock().unwrap().note(msg, ok); ctx.request_repaint(); };
             let fail = |msg: String| note(format!("FAIL amend {what}: {msg}"), false);
@@ -2072,7 +2119,7 @@ impl Engine {
                 pos: o.pos.unwrap_or(if o.closes() { opp(o.side) } else { o.side }) };
             // the new order against the risk limits too (in the task: the caller may hold the agg lock)
             let mid = if spot { 0.0 } else { venue_mid(&agg, &base, &quote, o.ex, &o.symbol) };
-            if !spot { let gate = risk_gate(&mut account.lock().unwrap(), o.ex, &req, mid); if let Err(e) = gate { return fail(format!("risk limit: {e}")); } }
+            if !spot { let gate = risk_gate_replacing(&mut account.lock().unwrap(), o.ex, &req, mid, &o); if let Err(e) = gate { return fail(format!("risk limit: {e}")); } }
             if trade::amends(&o, spot) {
                 match trade::amend(o.ex, &k, &o, spot, price, total, &r).await {
                     Ok(()) => note(format!("OK amend {what}"), true),
@@ -2118,7 +2165,7 @@ impl Engine {
                 Err(e) => fail(format!("cancel: {e:#}")),
                 Ok(()) if spot => {
                     match trade::spot::place(o.ex, &k, &o.symbol, o.side, req.kind, req.qty, &r, price, None).await {
-                        Ok(id) => note(format!("OK amend {what}: cancelled, the rest placed as {id}"), true),
+                        Ok(submission) => note(format!("OK amend {what}: cancelled, the rest placed as {}", submission.id), true),
                         Err(e) if trade::is_unknown_outcome(&e) => note(format!("UNKNOWN amend {what}: cancelled, the new order got no answer ({e:#}); it may be live: check Open Orders, it is never sent again"), false),
                         Err(e) => fail(format!("cancelled, the new order failed: {e:#}")),
                     }
@@ -3146,6 +3193,63 @@ mod tests {
         assert_eq!(a.algos.len(), 33);
         assert_eq!(a.algos.first().unwrap().id, 68);
         assert_eq!(a.algos.last().unwrap().id, 100);
+    }
+
+    #[test]
+    fn algo_trim_keeps_cancel_and_native_jobs_until_terminal() {
+        let mut a = Account::default();
+        let job = |id: u64, status: &str| AlgoJob { id, ex: Exchange::Bybit, symbol: "BTCUSDT".into(), buy: true, close: false, total: 1.0, sent: 0.0, slices: 1, done: 0, started_ms: 0, end_ms: 0, status: status.into(), cancelled: false, venue_id: None };
+        for i in 0..40 { a.algos.push(job(i, "done")); }
+        let mut sleeping_cancel = job(100, "cancelling");
+        sleeping_cancel.cancelled = true;
+        a.algos.push(sleeping_cancel);
+        let mut cancel_failed = job(101, "cancel failed: timeout");
+        cancel_failed.venue_id = Some("venue-1".into());
+        a.algos.push(cancel_failed);
+        let mut elapsed_native = job(102, "running on Binance");
+        elapsed_native.venue_id = Some("venue-2".into());
+        a.algos.push(elapsed_native);
+        let mut failed_start = job(103, "failed: venue rejected");
+        failed_start.cancelled = true;
+        a.algos.push(failed_start);
+
+        a.trim_algos();
+        for id in [100, 101, 102] { assert!(a.algos.iter().any(|j| j.id == id), "job {id} was trimmed before terminal confirmation"); }
+        assert!(!a.algos.iter().any(|j| j.id == 0));
+    }
+
+    #[test]
+    fn client_twap_stops_when_cancelled_or_its_id_is_missing() {
+        let account = Arc::new(Mutex::new(Account::default()));
+        assert!(algo_should_stop(&account, 9));
+        let job = AlgoJob { id: 9, ex: Exchange::Bybit, symbol: "BTCUSDT".into(), buy: true, close: false, total: 1.0, sent: 0.0, slices: 1, done: 0, started_ms: 0, end_ms: 0, status: "running".into(), cancelled: false, venue_id: None };
+        account.lock().unwrap().algos.push(job);
+        assert!(!algo_should_stop(&account, 9));
+        account.lock().unwrap().algos[0].cancelled = true;
+        assert!(algo_should_stop(&account, 9));
+    }
+
+    #[test]
+    fn amend_risk_replaces_only_the_matching_order_and_reservation_is_scoped() {
+        let mut a = Account::default();
+        a.limits.max_pos_usdt = 250.0;
+        let old = order("7", None, 0.0);
+        let same_id_elsewhere = OpenOrder { ex: Exchange::Bybit, price: 50.0, qty: 2.0, ..old.clone() };
+        let other_symbol = OpenOrder { symbol: "ETHUSDT".into(), price: 1000.0, ..old.clone() };
+        a.orders.extend([old.clone(), same_id_elsewhere, other_symbol]);
+        let req = OrderReq { symbol: "BTCUSDT".into(), pos: Side::Buy, close: false, kind: trade::Kind::Limit { price: 100.0, tif: trade::Tif::Gtc }, qty: 1.0, client_id: None, attach: None };
+        let (ctx, _) = risk_ctx_excluding(&mut a, old.ex, &req, 100.0, 0, 0, Some((old.ex, &old.symbol, &old.id)));
+        assert_eq!(ctx.pending_usdt, 100.0);
+        assert!(risk_gate_replacing(&mut a, old.ex, &req, 100.0, &old).is_ok());
+
+        let account = Arc::new(Mutex::new(Account::default()));
+        let key = (Exchange::Binance, false, "BTCUSDT".to_string(), "7".to_string());
+        assert!(account.lock().unwrap().amending.insert(key.clone()));
+        assert!(!account.lock().unwrap().amending.insert(key.clone()), "a concurrent retry for the same row must be rejected");
+        assert!(account.lock().unwrap().amending.insert((Exchange::Binance, false, "ETHUSDT".into(), "7".into())));
+        assert!(account.lock().unwrap().amending.insert((Exchange::Binance, true, "BTCUSDT".into(), "7".into())));
+        drop(AmendGuard { account: account.clone(), key: key.clone() });
+        assert!(!account.lock().unwrap().amending.contains(&key), "the reservation must be released when the task exits");
     }
 
     #[test]

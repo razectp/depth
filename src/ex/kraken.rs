@@ -46,9 +46,10 @@ pub fn spawn(sub: &Sub, tx: Tx) -> Vec<JoinHandle<()>> {
                 .sub(json!({"method": "subscribe", "params": {"channel": "book", "symbol": [&s], "depth": DEPTH}}).to_string())
                 .sub(json!({"method": "subscribe", "params": {"channel": "ticker", "symbol": [&s], "event_trigger": "bbo"}}).to_string())
                 .ping(Duration::from_secs(30), r#"{"method":"ping"}"#);
+            let original_prec = prec;
             run_resync(spec, move || {
-                let (e, sym, mut book, mut prec) = (e.clone(), sym.clone(), Book::default(), prec);
-                move |f| on_spot(&e, &sym, &mut book, &mut prec, f)
+                let (e, sym, mut book, mut prec) = (e.clone(), sym.clone(), Book::default(), original_prec);
+                move |f| on_spot(&e, &sym, &mut book, &mut prec, original_prec, f)
             }).await
         })],
         Market::Perp => {
@@ -92,8 +93,8 @@ fn checksum(book: &Book, (pd, qd): (usize, usize)) -> u32 {
 
 /// returns false when the book no longer matches Kraken's checksum, so the session restarts with a fresh
 /// snapshot instead of drawing a drifted book. A snapshot that fails means our digits are wrong, not the
-/// book: the check is turned off for this session rather than reconnecting in a loop.
-fn on_spot(e: &Emit, sym: &str, book: &mut Book, prec: &mut Option<(usize, usize)>, f: Frame) -> bool {
+/// book: the check is turned off for that session rather than reconnecting in a loop.
+fn on_spot(e: &Emit, sym: &str, book: &mut Book, prec: &mut Option<(usize, usize)>, original_prec: Option<(usize, usize)>, f: Frame) -> bool {
     let Frame::Text(t) = f else { return true };
     let Ok(v) = serde_json::from_str::<Value>(t) else { return true };
     for d in v["data"].as_array().into_iter().flatten() {
@@ -104,6 +105,9 @@ fn on_spot(e: &Emit, sym: &str, book: &mut Book, prec: &mut Option<(usize, usize
             }
             "book" => {
                 let snapshot = v["type"] == "snapshot";
+                // Every new subscription starts with a snapshot. Restore the pair's original
+                // precision before checking it so a previous session's mismatch never persists.
+                if snapshot { *prec = original_prec; }
                 let (mut bids, mut asks) = (obj_levels(&d["bids"]), obj_levels(&d["asks"]));
                 book.apply(snapshot, &bids, &asks);
                 // levels pushed beyond DEPTH get no delete from Kraken; drop them here and downstream
@@ -320,8 +324,9 @@ mod tests {
     fn feed(frames: &[&str], prec: (usize, usize)) -> (Vec<bool>, usize) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let e = Emit { ex: Exchange::Kraken, market: Market::Spot, tx };
-        let (mut book, mut prec) = (Book::default(), Some(prec));
-        let ok = frames.iter().map(|t| on_spot(&e, "BTC/USD", &mut book, &mut prec, Frame::Text(t))).collect();
+        let (mut book, original_prec) = (Book::default(), Some(prec));
+        let mut prec = original_prec;
+        let ok = frames.iter().map(|t| on_spot(&e, "BTC/USD", &mut book, &mut prec, original_prec, Frame::Text(t))).collect();
         (ok, std::iter::from_fn(|| rx.try_recv().ok()).filter(|m| matches!(m.ev, Event::Book { .. })).count())
     }
 
@@ -333,5 +338,28 @@ mod tests {
         assert_eq!(feed(&[SNAP, &drifted], (1, 8)), (vec![true, false], 1));
         // wrong decimals fail on the snapshot: the check is dropped instead of reconnecting forever
         assert_eq!(feed(&[SNAP, &drifted], (2, 8)), (vec![true, true], 2));
+    }
+
+    #[test]
+    fn snapshot_checksum_mismatch_is_rearmed_for_a_new_session() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Kraken, market: Market::Spot, tx };
+
+        // A bad snapshot disables checks for this handler after its initial snapshot.
+        let original_prec = Some((1, 8));
+        let mut first_prec = original_prec;
+        let mut first_book = Book::default();
+        let bad_snapshot = SNAP.replace("0.45647182", "0.45647181");
+        assert!(on_spot(&e, "BTC/USD", &mut first_book, &mut first_prec, original_prec, Frame::Text(&bad_snapshot)));
+        assert!(first_prec.is_none());
+        let drifted = UPD.replace("0.45763895", "0.45763894");
+        assert!(on_spot(&e, "BTC/USD", &mut first_book, &mut first_prec, original_prec, Frame::Text(&drifted)));
+
+        // `run_resync` creates a fresh book and callback after reconnect, seeded from the original
+        // pair precision. A drifted update is checked again and forces another resync.
+        let mut next_prec = original_prec;
+        let mut next_book = Book::default();
+        assert!(on_spot(&e, "BTC/USD", &mut next_book, &mut next_prec, original_prec, Frame::Text(SNAP)));
+        assert!(!on_spot(&e, "BTC/USD", &mut next_book, &mut next_prec, original_prec, Frame::Text(&drifted)));
     }
 }

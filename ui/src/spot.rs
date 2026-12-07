@@ -1,5 +1,5 @@
 //! Spot and margin order entry for the order column in Spot / Margin mode (Bybit, Binance): buy /
-//! sell, limit, post-only or market, sized in base units or in USDT. Prices come from the chosen
+//! sell, limit, post-only or market, sized in base units or in the selected quote. Prices come from the chosen
 //! venue's own spot book, never the composite index; a click in the book or on the chart sets the
 //! price. The confirm dialog (when on in Settings) shows exactly what is sent; the symbol's resting
 //! orders are listed under the ticket with a cancel each.
@@ -13,13 +13,15 @@ use depth::trade::{self, spot::Effect, Kind, OpenOrder, Tif};
 use depth::{Exchange, Market, Side};
 use eframe::egui::{self, Align2, RichText, Sense, Ui};
 
-struct Ticket { ex: Exchange, symbol: String, buy: bool, kind: Kind, qty: f64, ref_px: f64, margin: Option<Effect> }
+struct Ticket { ex: Exchange, base: String, quote: String, symbol: String, buy: bool, kind: Kind, qty: f64, ref_px: f64, margin: Option<Effect> }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Type { Limit, Post, Market }
 
 pub struct SpotPanel {
     ex: Exchange,
+    /// pair whose current limit price text belongs to
+    symbol: String,
     buy: bool,
     ty: Type,
     /// margin mode: what the order does with loans
@@ -28,7 +30,7 @@ pub struct SpotPanel {
     px: String,
     px_edited: bool,
     qty: String,
-    /// size typed in USDT instead of the base coin
+    /// size typed in the selected quote instead of the base coin
     in_quote: bool,
     confirm: Option<Ticket>,
     /// venues whose balances were asked for once per mode (later updates come with resyncs and orders)
@@ -41,13 +43,15 @@ pub struct SpotPanel {
 
 impl Default for SpotPanel {
     fn default() -> Self {
-        SpotPanel { ex: Exchange::Bybit, buy: true, ty: Type::Limit, effect: Effect::Borrow, px: String::new(), px_edited: false, qty: String::new(), in_quote: false,
+        SpotPanel { ex: Exchange::Bybit, symbol: String::new(), buy: true, ty: Type::Limit, effect: Effect::Borrow, px: String::new(), px_edited: false, qty: String::new(), in_quote: false,
                     confirm: None, asked: vec![], last_fill: None, sent_ms: 0 }
     }
 }
 
 fn parse(s: &str) -> Option<f64> { s.trim().replace(',', "").parse().ok().filter(|x: &f64| x.is_finite() && *x > 0.0) }
 fn trim(q: f64, dp: usize) -> String { format!("{q:.dp$}").trim_end_matches('0').trim_end_matches('.').to_string() }
+fn spot_symbol(base: &str, quote: &str) -> String { trade::quoted(base, quote) }
+fn balance_coin<'a>(buy: bool, base: &'a str, quote: &'a str) -> &'a str { if buy { quote } else { base } }
 
 /// Buy / sell as two halves, the chosen one filled green or red.
 pub(crate) fn side_toggle(ui: &mut Ui, buy: &mut bool, labels: (&str, &str)) -> bool {
@@ -65,7 +69,13 @@ impl SpotPanel {
     /// `market` is Spot or Margin; `fill` is the last price clicked in the book or on the chart.
     pub fn show(&mut self, ui: &mut Ui, a: &Agg, eng: &Engine, base: &str, market: Market, fill: Option<(Exchange, f64)>, confirm: bool) {
         let margin = market == Market::Margin;
-        let symbol = trade::quoted(base, &eng.quote);
+        let quote = eng.quote.as_str();
+        let symbol = spot_symbol(base, quote);
+        if self.symbol != symbol {
+            self.symbol = symbol.clone();
+            self.px.clear();
+            self.px_edited = false;
+        }
         if self.last_fill != Some(fill) {
             // a fill inherited from another mode is dropped when the mode switches (lib.rs), so
             // anything seen here is a real book / chart click: apply it, the first one too
@@ -77,7 +87,7 @@ impl SpotPanel {
             }
             self.last_fill = Some(fill);
         }
-        // the venue's own touch, native quote (USDT on both venues)
+        // the venue's own touch, in the selected quote
         let touch = a.venues.get(&(self.ex, Market::Spot)).and_then(|v| v.bbo.map(|b| (b[0], b[2])).or_else(|| Some((v.book.best_bid()?.0, v.book.best_ask()?.0))));
         let (keyed, bal, orders) = {
             let mut acc = eng.account.lock().unwrap();
@@ -98,7 +108,7 @@ impl SpotPanel {
                 kit::title(ui, t(if margin { "spot.margin_title" } else { "spot.title" }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if keyed && kit::button(ui, "↻", Look::Ghost, 20.0, Some(22.0), true).on_hover_text(t("spot.refresh")).clicked() { eng.spot_refresh(self.ex, ui.ctx()); }
-                    kit::chip(ui, &format!("{base}/USDT"), kit::Tone::Neutral);
+                    kit::chip(ui, &format!("{base}/{quote}"), kit::Tone::Neutral);
                 });
             });
             let venues: Vec<(Exchange, &str)> = trade::spot::VENUES.iter().map(|e| (*e, if *e == Exchange::Bybit { "Bybit" } else { "Binance" })).collect();
@@ -113,7 +123,7 @@ impl SpotPanel {
             if !self.px_edited { if let Some(p) = quote_px { self.px = fmt_px(p).replace(',', ""); } }
             if self.ty != Type::Market {
                 let bad = parse(&self.px).is_none();
-                let (r, _) = kit::field(ui, t("spot.price"), &mut self.px, "USDT", "spot_px", bad);
+                let (r, _) = kit::field(ui, t("spot.price"), &mut self.px, quote, "spot_px", bad);
                 if r.changed() { self.px_edited = true; }
                 // one-click prices from the venue's own touch
                 if let Some((b, k)) = touch {
@@ -131,7 +141,7 @@ impl SpotPanel {
             }
             // market orders: priced for the checks and the estimate at the touch they will take
             let px = if self.ty == Type::Market { touch.map(|(b, k)| if self.buy { k } else { b }) } else { parse(&self.px) };
-            let unit = if self.in_quote { "USDT" } else { base };
+            let unit = if self.in_quote { quote } else { base };
             let bad = !self.qty.is_empty() && parse(&self.qty).is_none();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -143,9 +153,9 @@ impl SpotPanel {
                     self.in_quote = !self.in_quote;
                 }
             });
-            // available: USDT when buying, the coin when selling; margin with Borrow adds nothing here
+            // available: the quote when buying, the coin when selling; margin with Borrow adds nothing here
             // (the venue lends up to its own limit)
-            let avail = if self.buy { free("USDT") } else { free(base) };
+            let avail = free(balance_coin(self.buy, base, quote));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let w = (ui.available_width() - 18.0) / 4.0;
@@ -163,24 +173,27 @@ impl SpotPanel {
             kit::group(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 let show = |c: &str| coin(c).map(|b| format!("{} {c}", fmt_qty(b.free))).unwrap_or_else(|| format!("0 {c}"));
-                kit::kv(ui, t("spot.avail"), if keyed { show("USDT") } else { "—".into() }, if self.buy { fg_strong() } else { mu() });
+                kit::kv(ui, t("spot.avail"), if keyed { show(quote) } else { "—".into() }, if self.buy { fg_strong() } else { mu() });
                 kit::kv(ui, "", if keyed { show(base) } else { "—".into() }, if self.buy { mu() } else { fg_strong() });
                 if margin {
-                    let debt: Vec<String> = [base, "USDT"].iter().filter_map(|c| coin(c).filter(|b| b.borrowed > 0.0).map(|b| format!("{} {c}", fmt_qty(b.borrowed)))).collect();
+                    let debt: Vec<String> = [base, quote].iter().filter_map(|c| coin(c).filter(|b| b.borrowed > 0.0).map(|b| format!("{} {c}", fmt_qty(b.borrowed)))).collect();
                     kit::kv(ui, t("spot.borrowed"), if debt.is_empty() { "—".into() } else { debt.join(" · ") }, if debt.is_empty() { mu() } else { WARN });
-                    let apr = a.venues.get(&(self.ex, Market::Margin)).and_then(|v| v.borrow_apr.get(if self.buy { "USDT" } else { base }).copied());
-                    kit::kv(ui, &format!("{} {}", t("spot.borrow_apr"), if self.buy { "USDT" } else { base }), apr.map_or("—".into(), |r| format!("{:.2}%", r * 100.0)), mu());
+                    let apr_coin = balance_coin(self.buy, base, quote);
+                    let apr = a.venues.get(&(self.ex, Market::Margin)).and_then(|v| v.borrow_apr.get(apr_coin).copied());
+                    kit::kv(ui, &format!("{} {apr_coin}", t("spot.borrow_apr")), apr.map_or("—".into(), |r| format!("{:.2}%", r * 100.0)), mu());
                 }
-                kit::kv(ui, t("spot.total"), match (qty, px) { (Some(q), Some(p)) => format!("≈ {:.2} USDT", q * p), _ => "—".into() }, fg());
+                kit::kv(ui, t("spot.total"), match (qty, px) { (Some(q), Some(p)) => format!("≈ {:.2} {quote}", q * p), _ => "—".into() }, fg());
                 if self.in_quote { kit::kv(ui, t("spot.qty"), qty.map_or("—".into(), |q| format!("≈ {} {base}", fmt_qty(q))), mu()); }
             });
             if !keyed { kit::note(ui, t("spot.no_keys"), WARN); return; }
             let label = format!("{} {base}{}", if self.buy { t("spot.buy") } else { t("spot.sell") }, qty.map(|q| format!("  {}", fmt_qty(q))).unwrap_or_default());
-            let ok = qty.is_some() && px.is_some();
+            let repay_waits_for_fill = margin && self.ex == Exchange::Bybit && self.effect == Effect::Repay && self.ty != Type::Market;
+            if repay_waits_for_fill { kit::note(ui, t("spot.repay_market"), WARN); }
+            let ok = qty.is_some() && px.is_some() && !repay_waits_for_fill;
             if kit::button(ui, &label, Look::Fill(if self.buy { up() } else { dn() }), H_LG, Some(f32::INFINITY), ok).clicked() {
                 let (q, p) = (qty.unwrap_or(0.0), px.unwrap_or(0.0));
                 let kind = match self.ty { Type::Market => Kind::Market, Type::Limit => Kind::Limit { price: p, tif: Tif::Gtc }, Type::Post => Kind::Limit { price: p, tif: Tif::PostOnly } };
-                let tk = Ticket { ex: self.ex, symbol: symbol.clone(), buy: self.buy, kind, qty: q, ref_px: p, margin: margin.then_some(self.effect) };
+                let tk = Ticket { ex: self.ex, base: base.to_string(), quote: quote.to_string(), symbol: symbol.clone(), buy: self.buy, kind, qty: q, ref_px: p, margin: margin.then_some(self.effect) };
                 if confirm { self.confirm = Some(tk); } else { self.send(&tk, eng, ui.ctx()); }
             }
             if self.ex == Exchange::Binance && !margin { kit::note(ui, t("spot.binance_wallet"), dim()); }
@@ -192,18 +205,19 @@ impl SpotPanel {
             }
             self.orders(ui, eng, &orders);
         });
-        self.confirm_dialog(ui, eng, base);
+        self.confirm_dialog(ui, eng);
     }
 
-    /// A trading hotkey in Spot / Margin mode, on this panel's venue: buy / sell `usdt` notional at
+    /// A trading hotkey in Spot / Margin mode, on this panel's venue: buy / sell quote notional at
     /// the venue's own touch (a limit joining the queue) or at market, through the same confirmation
     /// as the button; margin orders use the hotkeys' own `loan` (Settings, Normal by default), never
     /// the panel's Borrow default; cancel the symbol's orders.
     /// Close-all has no spot meaning (it would sell the coin) and does nothing here.
     #[allow(clippy::too_many_arguments)]
-    pub fn hotkey(&mut self, act: Act, usdt: f64, loan: u8, a: &Agg, eng: &Engine, base: &str, market: Market, confirm: bool, ctx: &egui::Context) {
+    pub fn hotkey(&mut self, act: Act, notional: f64, loan: u8, a: &Agg, eng: &Engine, base: &str, market: Market, confirm: bool, ctx: &egui::Context) {
         if self.confirm.is_some() { return; }
-        let symbol = trade::quoted(base, &eng.quote);
+        let quote = eng.quote.as_str();
+        let symbol = spot_symbol(base, quote);
         let margin = market == Market::Margin;
         if act == Act::CancelAll {
             let acc = eng.account.lock().unwrap();
@@ -216,13 +230,19 @@ impl SpotPanel {
         }
         let buy = matches!(act, Act::BuyBid | Act::BuyMarket);
         let mkt = matches!(act, Act::BuyMarket | Act::SellMarket);
-        if usdt <= 0.0 || !matches!(act, Act::BuyBid | Act::SellAsk | Act::BuyMarket | Act::SellMarket) { return; }
+        if notional <= 0.0 || !matches!(act, Act::BuyBid | Act::SellAsk | Act::BuyMarket | Act::SellMarket) { return; }
+        if margin && self.ex == Exchange::Bybit && loan == 2 && !mkt {
+            self.sent_ms = depth::now_ms();
+            eng.account.lock().unwrap().note(t("spot.repay_market").into(), false);
+            ctx.request_repaint();
+            return;
+        }
         let touch = a.venues.get(&(self.ex, Market::Spot)).and_then(|v| v.bbo.map(|b| (b[0], b[2])).or_else(|| Some((v.book.best_bid()?.0, v.book.best_ask()?.0))));
         let Some((b, k)) = touch else { return };
         // limit: join our own side; market: priced at the side it takes
         let p = if mkt == buy { k } else { b };
         let kind = if mkt { Kind::Market } else { Kind::Limit { price: p, tif: Tif::Gtc } };
-        let tk = Ticket { ex: self.ex, symbol, buy, kind, qty: parse(&trim(usdt / p, 8)).unwrap_or(0.0), ref_px: p, margin: margin.then_some(match loan { 1 => Effect::Borrow, 2 => Effect::Repay, _ => Effect::Plain }) };
+        let tk = Ticket { ex: self.ex, base: base.to_string(), quote: quote.to_string(), symbol, buy, kind, qty: parse(&trim(notional / p, 8)).unwrap_or(0.0), ref_px: p, margin: margin.then_some(match loan { 1 => Effect::Borrow, 2 => Effect::Repay, _ => Effect::Plain }) };
         if tk.qty <= 0.0 { return; }
         if confirm { self.confirm = Some(tk); } else { self.send(&tk, eng, ctx); }
     }
@@ -254,7 +274,7 @@ impl SpotPanel {
         }
     }
 
-    fn confirm_dialog(&mut self, ui: &mut Ui, eng: &Engine, base: &str) {
+    fn confirm_dialog(&mut self, ui: &mut Ui, eng: &Engine) {
         let Some(tk) = self.confirm.take() else { return };
         let (mut cancel, mut send) = (false, false);
         let r = dialog("spot_confirm").show(ui.ctx(), |ui| {
@@ -262,14 +282,14 @@ impl SpotPanel {
             ui.spacing_mut().item_spacing.y = 10.0;
             let side = if tk.buy { t("spot.buy") } else { t("spot.sell") };
             let what = if tk.margin.is_some() { t("spot.margin_title") } else { t("spot.title") };
-            dialog_title(ui, &format!("{side} {base}"), &format!("{:?} · {what}", tk.ex), Some((side, if tk.buy { kit::Tone::Up } else { kit::Tone::Down })));
+            dialog_title(ui, &format!("{side} {}/{}", tk.base, tk.quote), &format!("{:?} · {what}", tk.ex), Some((side, if tk.buy { kit::Tone::Up } else { kit::Tone::Down })));
             kit::group(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 kit::kv(ui, t("spot.type"), match tk.kind { Kind::Market => t("spot.market").to_string(), Kind::Limit { tif: Tif::PostOnly, .. } => t("spot.post").to_string(), _ => format!("{} GTC", t("spot.limit")) }, fg());
                 if let Some(e) = tk.margin { kit::kv(ui, t("spot.loan"), t(match e { Effect::Plain => "spot.normal", Effect::Borrow => "spot.borrow", Effect::Repay => "spot.repay" }).into(), fg()); }
-                kit::kv(ui, t("spot.price"), match tk.kind { Kind::Limit { price, .. } => fmt_px(price), _ => format!("≈ {}", fmt_px(tk.ref_px)) }, fg());
-                kit::kv(ui, t("spot.qty"), format!("{} {base}", fmt_qty(tk.qty)), fg_strong());
-                kit::kv(ui, t("spot.total"), format!("≈ {:.2} USDT", tk.qty * tk.ref_px), WARN);
+                kit::kv(ui, t("spot.price"), match tk.kind { Kind::Limit { price, .. } => format!("{} {}", fmt_px(price), tk.quote), _ => format!("≈ {} {}", fmt_px(tk.ref_px), tk.quote) }, fg());
+                kit::kv(ui, t("spot.qty"), format!("{} {}", fmt_qty(tk.qty), tk.base), fg_strong());
+                kit::kv(ui, t("spot.total"), format!("≈ {:.2} {}", tk.qty * tk.ref_px, tk.quote), WARN);
             });
             ui.label(RichText::new(t("spot.untested")).font(prop(11.5)).color(WARN));
             ui.columns(2, |c| {
@@ -279,5 +299,17 @@ impl SpotPanel {
         });
         if send { self.send(&tk, eng, ui.ctx()); }
         if !(send || cancel || r.should_close()) { self.confirm = Some(tk); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_pair_drives_spot_and_hotkey_units() {
+        assert_eq!(spot_symbol("BTC", "USDC"), "BTCUSDC");
+        assert_eq!(balance_coin(true, "BTC", "USDC"), "USDC");
+        assert_eq!(balance_coin(false, "BTC", "USDC"), "BTC");
     }
 }
